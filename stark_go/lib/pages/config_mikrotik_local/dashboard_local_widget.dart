@@ -45,6 +45,13 @@ class _DashboardLocalWidgetState extends State<DashboardLocalWidget> {
   int _selectedIndex = 0;
   late List<Widget> _paginas;
 
+  // Token de recarga: cambiarle la `key` a una pestaña es lo ÚNICO que hace que
+  // Flutter recree su State y vuelva a leer del router. (Reemplazar el widget
+  // por otra instancia del mismo tipo NO reinicia el State → el botón
+  // "Recargar datos" parecía no hacer nada.)
+  int _tokenPerfiles = 0;
+  int _tokenFichas = 0;
+
   final List<_TabInfo> _tabs = const [
     _TabInfo(icon: Icons.people_alt_rounded, label: 'Perfiles', color: _C.purple),
     _TabInfo(icon: Icons.vpn_key_rounded, label: 'Fichas', color: _C.accent),
@@ -53,35 +60,43 @@ class _DashboardLocalWidgetState extends State<DashboardLocalWidget> {
     _TabInfo(icon: Icons.shield_rounded, label: 'Blindaje', color: _C.success),
   ];
 
-  @override
-  void initState() {
-    super.initState();
-    _paginas = [
-      PerfilesLocalWidget(api: widget.api),
-      FichasLocalWidget(api: widget.api),
-      HotspotDesignWidget(
+  Widget _perfilesPage() => PerfilesLocalWidget(
+        key: ValueKey('perfiles-$_tokenPerfiles'),
+        api: widget.api,
+      );
+
+  Widget _fichasPage() => FichasLocalWidget(
+        key: ValueKey('fichas-$_tokenFichas'),
+        api: widget.api,
+      );
+
+  Widget _hotspotPage() => HotspotDesignWidget(
         host: widget.api.ip,
         usuario: widget.api.usuario,
         clave: widget.api.password, // TODO: confirma que MikrotikLocalApi exponga este getter
         puertoFtp: 21,
-      ),
+      );
+
+  @override
+  void initState() {
+    super.initState();
+    _paginas = [
+      _perfilesPage(),
+      _fichasPage(),
+      _hotspotPage(),
       BlindajeLocalWidget(api: widget.api),
     ];
   }
 
+  /// Botón "Recargar datos": vuelve a leer del router las pestañas de DATOS
+  /// (Perfiles y Fichas). Hotspot y Blindaje se conservan porque pueden tener
+  /// cambios sin guardar.
   void _recargar() {
     setState(() {
-      _paginas = [
-        PerfilesLocalWidget(api: widget.api),
-        FichasLocalWidget(api: widget.api),
-        HotspotDesignWidget(
-          host: widget.api.ip,
-          usuario: widget.api.usuario,
-          clave: widget.api.password, // TODO: confirma que MikrotikLocalApi exponga este getter
-          puertoFtp: 21,
-        ),
-        BlindajeLocalWidget(api: widget.api),
-      ];
+      _tokenPerfiles++;
+      _tokenFichas++;
+      _paginas[0] = _perfilesPage();
+      _paginas[1] = _fichasPage();
     });
   }
 

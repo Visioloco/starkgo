@@ -36,4 +36,40 @@ void main() {
       expect(AntenasService.ipEnSubred(ipB, '10.10.15.0/24'), isFalse);
     });
   });
+
+  group('AntenasService.comandoNetmap', () {
+    test('usa la RED COMPLETA (.0-.255) y no el rango de hosts', () {
+      // RouterOS rechaza el rango de hosts con:
+      //   failure: netmap action requires to-address be whole network
+      final cmd = AntenasService.comandoNetmap(
+        redTunel: '10.10.16.0/24',
+        redLocal: '10.10.15.0/24',
+      );
+      expect(cmd, contains('chain=dstnat'));
+      expect(cmd, contains('action=netmap'));
+      expect(cmd, contains('in-interface=wg1'));
+      expect(cmd, contains('dst-address=10.10.16.0-10.10.16.255'));
+      expect(cmd, contains('to-addresses=10.10.15.0-10.10.15.255'));
+      expect(cmd, contains('place-before=0'));
+      expect(cmd.contains('-10.10.15.254 '), isFalse);
+    });
+
+    test('respeta la interfaz y la red local indicadas', () {
+      final cmd = AntenasService.comandoNetmap(
+        redTunel: '10.10.20.0/24',
+        redLocal: '192.168.1.0/24',
+        interfaz: 'wg2',
+      );
+      expect(cmd, contains('in-interface=wg2'));
+      expect(cmd, contains('dst-address=10.10.20.0-10.10.20.255'));
+      expect(cmd, contains('to-addresses=192.168.1.0-192.168.1.255'));
+    });
+
+    test('devuelve vacío si alguna red no es IPv4', () {
+      expect(
+        AntenasService.comandoNetmap(redTunel: '10.10.16.0/24', redLocal: 'x'),
+        isEmpty,
+      );
+    });
+  });
 }

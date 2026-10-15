@@ -21,12 +21,20 @@ pago** en lugar de simplemente "sin internet".
 | Suspender (mora) | Agrega IP a `morosos` (drop total) + WhatsApp | Igual **+** quita el `ip hotspot ip-binding` (bypass) de esa IP **+** corta su sesión de hotspot activa → queda cautiva y ve el portal **al instante** |
 | Reactivar (activo) | Saca IP de `morosos` + WhatsApp | Igual **+** vuelve a crear el `ip-binding type=bypassed` → navega normal sin portal |
 
-> ✅ **Blindaje automático (siempre):** cada vez que creás un cliente o lo
-> reactivás (botón *Activo* en Detalle Cliente, o registrás un pago), la app
-> encola el `ip-binding type=bypassed` de su IP **aunque el portal esté
-> apagado**. Si el hotspot no está configurado el binding queda inerte y no
-> molesta a nadie; si está encendido, evita que el cliente vea el portal
-> cautivo. (Antes esto sólo pasaba con `portalMorosos: true`.)
+> ✅ **Blindaje automático del alta (con el portal encendido):** si
+> `portalMorosos: true`, cada vez que creás un cliente (o registrás una
+> sectorial) la app encola además el `ip-binding type=bypassed` de su IP, así
+> el hotspot NO le muestra el portal cautivo y navega normal desde el primer
+> minuto.
+>
+> ⛔ **Con `portalMorosos: false` la app NO toca el hotspot**: sólo se crea la
+> Simple Queue de velocidad. (Así el router del cliente queda intacto si no
+> usás hotspot.)
+>
+> ⚠️ **Si activás el portal DESPUÉS de haber creado clientes**, esas IPs
+> todavía no tienen binding y verían el portal: pegá el **Paso 3** de
+> *Config. MikroTik → Portal de pago* (crea el `bypassed` de todas las IPs que
+> ya tienen cola) y después activá el hotspot.
 
 Los comandos llegan por la **misma cola del VPS** (el script/scheduler del
 MikroTik que ya tienes), así que no necesitas tocar el scheduler. La cola ahora
@@ -228,6 +236,56 @@ Abre **New Terminal** en Winbox y ejecuta:
 El hotspot muestra el archivo `hotspot/login.html` del MikroTik. En la app ya
 tienes el **editor de diseño del hotspot** que sube esas páginas por FTP
 (`hotspot_ftp_service.dart`).
+
+### ⚠️ La carpeta: `hotspot/login.html` (no `flash/hotspot/…`)
+
+En RouterOS la raíz del FTP **es el disco** (`flash`), así que la ruta real del
+portal es **`hotspot/login.html`** — lo que Winbox muestra como
+`flash/hotspot/login.html` es el *mismo* archivo con el nombre del disco delante.
+
+Si algo sube el archivo usando el prefijo `flash/` (por ejemplo copiando la ruta
+de Winbox en un cliente FTP, un arrastrar-y-soltar, o un script viejo), RouterOS
+crea una carpeta `flash` **dentro** de flash: el portal queda **duplicado** y el
+router sigue sirviendo la copia buena (`hotspot/…`), por lo que "no se ve el
+cambio".
+
+| Qué hace la app (desde esta versión) | Detalle |
+|---|---|
+| Detecta la carpeta real del portal | Prueba `hotspot` y `flash/hotspot`, verifica el `CWD` y sube/lee **siempre** ahí (antes subía a ciegas) |
+| Limpia el duplicado al publicar | Borra `flash/hotspot/*.html` (y el logo) y las carpetas vacías; si lo hace, el aviso dice *"limpié la copia duplicada"* |
+| Falla con mensaje claro | Si no encuentra la carpeta del portal, avisa en vez de subir a otro lado |
+
+**Para revisar/limpiar a mano** (Winbox → New Terminal):
+
+```routeros
+/file print
+# Si ves una carpeta "flash" adentro de flash (flash/hotspot/login.html),
+# borrá esa copia duplicada y la carpeta:
+/file remove [find where name~"^flash/hotspot"]
+/file print
+# y si la carpeta quedó vacía:
+/file remove [find where name="flash"]
+```
+
+En la app, el aviso de publicación te dice si limpió algo. Si querés el detalle
+del FTP (carpeta detectada, archivos y raíz), el servicio expone
+`diagnosticar()` (se puede llamar desde el editor para verlo en pantalla).
+
+#### ¿No tienes el HTML? **Guía + prompt para la IA** (dentro de la app)
+
+En **Conexión Local → Hotspot → Diseño del portal WiFi** hay una tarjeta
+**"Guía + prompt para la IA"** (y un botón **Guía del HTML** arriba, junto a
+*Usar plantilla base*):
+
+| Botón | Qué hace |
+|---|---|
+| **Copiar prompt** | Copia el prompt de la página que estés editando (*login, status, logout o errores*) **ya con los datos que exige el MikroTik**: `<form name="login" action="$(link-login-only)">`, los inputs `username`/`password`, `$(error)`, `$(username)`, `$(ip)`, `$(uptime)`, `$(link-logout)`… |
+| **Ver guía completa** | Abre la guía con: **(1)** lo obligatorio de esa página, **(2)** las reglas generales (un solo archivo HTML con el `<style>` adentro, logo como `logo.png`, nada de fuentes/scripts de internet) y **(3)** el prompt a la vista para leerlo o copiarlo |
+
+> 💡 Flujo completo: **Copiar prompt** → pegarlo en tu IA (ChatGPT, Gemini…) →
+> pegar el HTML que devuelva en el editor → **Logo** → **Publicar**.
+> Si la IA cambió el formulario o las variables, la app te avisa antes de publicar
+> (*"Faltan elementos clave"*).
 
 Ajusta el **login** para que, en vez de pedir usuario/clave, muestre:
 

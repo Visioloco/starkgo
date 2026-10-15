@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:stark_go/services/pdf_fichas_service.dart';
@@ -64,6 +66,46 @@ void main() {
 
     test('un tamaño de bloque inválido se rechaza', () {
       expect(() => dividirEnBloques([1, 2, 3], 0), throwsArgumentError);
+    });
+  });
+
+  // ── PDF: 40 pines por hoja A4 ────────────────────────────────────────────
+  group('PDF de fichas — 40 por hoja', () {
+    test('la grilla es 5 columnas × 8 filas = 40 por hoja', () {
+      expect(kFichasPorFila, 5);
+      expect(kFilasPorHoja, 8);
+      expect(kFichasPorHoja, 40);
+    });
+
+    /// Cuenta las páginas del PDF (cada hoja lleva su propio objeto /Page).
+    int paginas(Uint8List bytes) {
+      final texto = String.fromCharCodes(bytes);
+      return RegExp(r'/Type\s*/Page(?![s])').allMatches(texto).length;
+    }
+
+    Future<Uint8List> pdfDe(int cantidad) {
+      final fichas = List.generate(
+        cantidad,
+        (i) => {'usuario': 'pin${i + 1}', 'clave': 'pin${i + 1}'},
+      );
+      return FichasPdfBuilder.construir(fichas: fichas, perfil: '1hora');
+    }
+
+    test('40 fichas entran en 1 hoja', () async {
+      expect(paginas(await pdfDe(40)), 1);
+    });
+
+    test('41 fichas necesitan 2 hojas', () async {
+      expect(paginas(await pdfDe(41)), 2);
+    });
+
+    test('80 fichas → 2 hojas y 100 → 3 hojas', () async {
+      expect(paginas(await pdfDe(80)), 2);
+      expect(paginas(await pdfDe(100)), 3);
+    });
+
+    test('una sola ficha sigue saliendo en 1 hoja', () async {
+      expect(paginas(await pdfDe(1)), 1);
     });
   });
 }

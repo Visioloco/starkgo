@@ -197,9 +197,10 @@ wg show wg0                             # peers activos
 ```bash
 # 1) Versión + endpoints del VPS (NO necesita apikey):
 curl -s http://5.161.88.42:3000/
-# ✅ Esperado: {"status":"StarkGo API v2.6","endpoints_wireguard":["/wg/info",...],"colas_activas":{...}}
+# ✅ Esperado: {"status":"StarkGo API v2.8","endpoints_wireguard":["/wg/info","/wg/diag",...],"colas_activas":{...}}
 # ❌ Si dice "v2.5" o NO aparece "endpoints_wireguard" → el VPS tiene el index.js
 #    viejo: subir functions/index.js y reiniciar el servicio.
+# ❌ Si NO aparece "/wg/diag" → es v2.7 o anterior: ver VPS_REVISAR_KEYS.md §8.
 
 # 2) ¿Existe el endpoint que usa la app? (sin apikey debe dar 401, NUNCA 404):
 curl -s -o /dev/null -w "%{http_code}\n" -X POST \
@@ -344,11 +345,13 @@ Con el switch **"Uso NAT (netmap) para las antenas"** activado:
 
 ```routeros
 /ip firewall nat add chain=dstnat in-interface=wg1 \
-  dst-address=10.10.15.1-10.10.15.254 action=netmap \
-  to-addresses=192.168.1.1-192.168.1.254 place-before=0 comment="StarkGo netmap"
+  dst-address=10.10.15.0-10.10.15.255 action=netmap \
+  to-addresses=192.168.1.0-192.168.1.255 place-before=0 comment="StarkGo netmap"
 ```
 
-> 🔁 El rango debe ser de **mismo tamaño** (1↔1) y conservar la última octeta.
+> 🔁 El rango debe ser de **mismo tamaño** (1↔1), conservar la última octeta y ser
+> la **red completa** (`.0`–`.255`): con `.1`–`.254` RouterOS v7 devuelve
+> *`failure: netmap action requires to-address be whole network`*.
 > Con eso, `10.10.15.20` llega al airOS que está en `192.168.1.20`, en **todos
 > los puertos** (http, https, ssh, ICMP).
 

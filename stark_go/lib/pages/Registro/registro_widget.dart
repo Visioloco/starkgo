@@ -3,6 +3,7 @@ import 'package:stark_go/pages/activar_membresia/activar_membresia_widget.dart';
 import '/auth/firebase_auth/auth_util.dart';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/index.dart';
+import '/services/perfil_usuario_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
@@ -426,89 +427,41 @@ class _RegistroWidgetState extends State<RegistroWidget> with SingleTickerProvid
         statusBarBrightness: Brightness.dark,
       ));
 
-      // Verificar si el usuario ya existe en Firestore
-      final uid = user.uid;
-      final email = user.email ?? '';
-      var doc = await FirebaseFirestore.instance.collection('user').doc(uid).get();
+      // ════════════════════════════════════════════════════════════
+      //  PERFIL EN FIRESTORE + MEMBRESÍA
+      //
+      //  Igual que en `login_widget`: `signInWithGoogle()` ya creó
+      //  `user/{uid}` con `maybeCreateUser()` (sólo uid · email ·
+      //  display_name · photo_url · created_time · phone_number), así que el
+      //  documento SIEMPRE existe y las ramas `if (!doc.exists)` que había
+      //  aquí nunca se ejecutaban → las cuentas de Google quedaban sin
+      //  nombre/apellido/activo/rol/planMembresia/fechaVencimiento (había
+      //  que crearlos a mano en Firebase) y sin heredar la membresía pagada
+      //  con otra cuenta del mismo correo.
+      //
+      //  `asegurarPerfil()` completa SIEMPRE los campos que falten (merge,
+      //  sin pisar nada) y hereda la membresía vigente del mismo correo.
+      // ════════════════════════════════════════════════════════════
+      final perfil = await PerfilUsuarioService.asegurarPerfil(
+        uid: user.uid,
+        email: user.email ?? '',
+        displayName: user.displayName,
+        // En FlutterFlow el getter se llama `photoUrl` (no `photoURL`).
+        photoUrl: user.photoUrl,
+      );
+      if (!mounted) return;
 
-      // ── Si no existe con el uid de Google, buscar por email ──
-      // Esto ocurre cuando la cuenta fue creada con email/contraseña
-      // y luego se intenta entrar con Google (que genera un uid distinto).
-      if (!doc.exists && email.isNotEmpty) {
-        final query = await FirebaseFirestore.instance.collection('user').where('email', isEqualTo: email).limit(1).get();
-
-        if (query.docs.isNotEmpty) {
-          final existingDoc = query.docs.first;
-          final existingUid = existingDoc.id;
-
-          // Vincular la cuenta existente al nuevo uid de Google
-          // (copiar el documento al nuevo uid y eliminar el antiguo)
-          final existingData = existingDoc.data();
-          await FirebaseFirestore.instance.collection('user').doc(uid).set({
-            ...existingData,
-            'uid': uid,
-            'email': email,
-          }, SetOptions(merge: true));
-
-          // Eliminar el documento antiguo para evitar duplicados
-          if (existingUid != uid) {
-            await FirebaseFirestore.instance.collection('user').doc(existingUid).delete();
-          }
-
-          // Recargar el documento con el nuevo uid
-          doc = await FirebaseFirestore.instance.collection('user').doc(uid).get();
-        }
-      }
-
-      if (!doc.exists) {
-        // Usuario nuevo → crear documento y enviar a elegir membresía
-        final partesNombre = (user.displayName ?? '').trim().split(' ');
-        final nombre = partesNombre.isNotEmpty ? partesNombre.first : '';
-        final apellido = partesNombre.length > 1 ? partesNombre.sublist(1).join(' ') : '';
-
-        await FirebaseFirestore.instance.collection('user').doc(uid).set({
-          'uid': uid,
-          'email': email,
-          'nombre': nombre,
-          'apellido': apellido,
-          'telefono': '',
-          'activo': false,
-          'rol': 'operador',
-          'planMembresia': '',
-          'mesesMembresia': 0,
-          'fechaVencimiento': Timestamp.fromDate(
-            DateTime.now().subtract(const Duration(days: 1)),
-          ),
-          'created_time': FieldValue.serverTimestamp(),
-        }, SetOptions(merge: true));
-
-        if (mounted) {
-          context.pushNamed(ActivarMembresiaWidget.routeName);
-        }
-        return;
-      }
-
-      // Usuario existente → verificar membresía
-      final data = doc.data()!;
-
-      final ts = data['fechaVencimiento'] as Timestamp?;
-      final activo = data['activo'] ?? false;
-
-      if (ts != null && DateTime.now().isAfter(ts.toDate())) {
-        // Membresía vencida → renovar
-        if (mounted) {
-          context.goNamed('RenovarMembresia');
-        }
-      } else if (activo == true) {
-        // Membresía activa → Home
-        if (mounted) {
-          context.goNamedAuth(HomeWidget.routeName, context.mounted);
-        }
+      // Membresía vencida → renovar · activa → Home · ninguna → activar.
+      // Si el perfil no se pudo leer (sin red) se va al Home, que vuelve a
+      // validar la membresía, para no negarle el acceso a quien ya pagó.
+      final estado = PerfilUsuarioService.estadoDe(perfil);
+      if (estado == EstadoMembresia.vencida) {
+        context.goNamed('RenovarMembresia');
+      } else if (estado == EstadoMembresia.inactiva ||
+          (estado == EstadoMembresia.sinPlan && perfil.isNotEmpty)) {
+        context.pushNamed(ActivarMembresiaWidget.routeName);
       } else {
-        // Sin membresía activa → elegir membresía
-        if (mounted) {
-          context.pushNamed(ActivarMembresiaWidget.routeName);
-        }
+        context.goNamedAuth(HomeWidget.routeName, context.mounted);
       }
     } catch (e) {
       if (mounted) {

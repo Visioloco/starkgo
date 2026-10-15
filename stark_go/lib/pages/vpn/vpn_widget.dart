@@ -11,6 +11,8 @@ import 'package:stark_go/services/antenas_service.dart';
 import 'package:stark_go/services/notificaciones_service.dart';
 import 'package:stark_go/services/vpn_controller.dart';
 import 'package:stark_go/services/vps_service.dart';
+import 'package:stark_go/pages/leases_mikrotik/leases_mikrotik_widget.dart';
+import 'package:stark_go/pages/config_mikrotik_local/hotspot_design_widget.dart';
 
 import 'antena_webview_page.dart';
 import 'config_vpn_widget.dart';
@@ -79,15 +81,40 @@ class _VpnWidgetState extends State<VpnWidget> {
   /// Subred donde viven las IPs **reales** de las antenas:
   ///  · netmap ON  → tu red local (ej. 192.168.1.0/24)
   ///  · netmap OFF → la subred del túnel (10.10.15.0/24 o 192.168.10.0/24)
-  String get _redReal =>
-      (_usarNetmap && AntenasService.cidrValido(_subredLocal))
-          ? _subredLocal
-          : _redAntenas;
+  String get _redReal => (_usarNetmap && AntenasService.cidrValido(_subredLocal)) ? _subredLocal : _redAntenas;
 
   /// IP del MikroTik para abrir su panel web (desde config_mikrotik).
   String _mikrotikIp = '';
+
+  /// IP del MikroTik **dentro del túnel** (`10.50.50.Y`): es la única que
+  /// responde por el túnel en cualquier modo, porque está en los AllowedIPs
+  /// del teléfono. Se prefiere para abrir WebFig.
+  String _mikrotikTunelIp = '';
+
   String _mikrotikUser = '';
   String _mikrotikPass = '';
+
+  /// Aviso cuando (sin netmap) tu red local NO es la subred del túnel: el panel
+  /// del MikroTik y las antenas viven en tu red local, y el teléfono sólo
+  /// enruta por el túnel el hub (`10.50.50.0/24`) + la subred del túnel, así
+  /// que esas IPs no se alcanzan (el típico "registró pero no entra").
+  String? get _avisoSubred {
+    if (_usarNetmap) return null;
+    final lan = _subredLocal.trim();
+    if (!AntenasService.cidrValido(lan) || !AntenasService.cidrValido(_redAntenas)) {
+      return null;
+    }
+    final lanIp = lan.split('/').first.trim();
+    final tunIp = _redAntenas.split('/').first.trim();
+    // "Misma subred" ⇔ cada una contiene a la otra (tolerante a 10.10.15.1/24).
+    final misma = AntenasService.ipEnSubred(lanIp, _redAntenas) && AntenasService.ipEnSubred(tunIp, lan);
+    if (misma) return null;
+    return 'Tu red local ($lan) no es la subred del túnel ($_redAntenas). '
+        'El panel y las antenas están en tu red local, así que por el túnel no '
+        'se alcanzan. Opción 1: en Configurar VPN escribí la MISMA red del '
+        'túnel ($_redAntenas) y volvé a registrar el MikroTik. Opción 2: '
+        'activá netmap si esa red está repetida en otra empresa.';
+  }
 
   // ── Búsqueda y filtro de antenas ──
   final TextEditingController _buscarCtrl = TextEditingController();
@@ -185,6 +212,7 @@ class _VpnWidgetState extends State<VpnWidget> {
         final d = doc.data() as Map<String, dynamic>;
         setState(() {
           _mikrotikIp = (d['mikrotikIp'] ?? '').toString().trim();
+          _mikrotikTunelIp = (d['mikrotikTunelIp'] ?? '').toString().trim();
           _mikrotikUser = (d['mikrotikUser'] ?? '').toString().trim();
           _mikrotikPass = (d['mikrotikPass'] ?? '').toString().trim();
           _usarNetmap = (d['usarNetmap'] ?? false) == true;
@@ -375,6 +403,15 @@ class _VpnWidgetState extends State<VpnWidget> {
                       _buildStatusCard(),
                       const SizedBox(height: 12),
                       _buildGuiaBoton(),
+                      const SizedBox(height: 10),
+                      // 📌 «IPs del MikroTik»: antes estaba en el menú lateral.
+                      // Vive acá porque es lo mismo que el túnel y las antenas:
+                      // ver desde afuera los equipos que el router tiene conectados.
+                      _buildLeasesBoton(),
+                      const SizedBox(height: 10),
+                      // 💳 Portal de pago (mora) que publica el VPS: antes estaba
+                      // mezclado en el editor del hotspot LOCAL.
+                      _buildPortalPagoVps(),
                       if (_vpn.needsExtraSetup) _buildSetupBanner(),
                       if (_lastError != null) _buildErrorBanner(),
                       const SizedBox(height: 14),
@@ -622,6 +659,116 @@ class _VpnWidgetState extends State<VpnWidget> {
     );
   }
 
+  /// Tarjeta **IPs del MikroTik** (leases DHCP): lista los equipos que el router
+  /// tiene conectados con su IP/MAC y permite marcarlos como StarkGo. Estaba en
+  /// el menú lateral; ahora vive en esta pantalla, junto al túnel y las antenas.
+  /// Funciona con el panel local conectado o (si no) por el VPS.
+  Widget _buildLeasesBoton() {
+    return InkWell(
+      onTap: () => Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => const LeasesMikrotikWidget()),
+      ),
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: _C.surface,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: _C.border),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: _C.success.withOpacity(0.12),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Icon(Icons.wifi_find_rounded, color: _C.success, size: 20),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('IPs del MikroTik', style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 13.5, fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 2),
+                  Text('Equipos y antenas conectados (IP/MAC) · leases del DHCP',
+                      style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 11)),
+                ],
+              ),
+            ),
+            const Icon(Icons.chevron_right_rounded, color: _C.textSec, size: 20),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Abre el editor de la página del **portal de pago (mora) que publica el
+  /// VPS**: es el HTML que ve el cliente cuando su servicio está suspendido.
+  /// Antes esto vivía mezclado dentro del editor del hotspot LOCAL; ahora son
+  /// dos cosas separadas (ver `hotspot_design_widget.dart`, `soloPortalVps`).
+  void _abrirPortalPagoVps() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => Scaffold(
+          appBar: AppBar(
+            backgroundColor: _C.surface,
+            title: Text('Portal de pago (VPS)',
+                style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 15, fontWeight: FontWeight.w700)),
+          ),
+          body: HotspotDesignWidget(host: '', usuario: '', clave: '', soloPortalVps: true),
+        ),
+      ),
+    );
+  }
+
+  /// Tarjeta **Portal de pago (VPS)**: la página del moroso se edita acá (no en
+  /// el panel local, que es solo para el hotspot del router).
+  Widget _buildPortalPagoVps() {
+    return InkWell(
+      onTap: _abrirPortalPagoVps,
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: _C.surface,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: _C.border),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: _C.warning.withOpacity(0.12),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Icon(Icons.payments_rounded, color: _C.warning, size: 20),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Portal de pago (VPS)',
+                      style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 13.5, fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 2),
+                  Text('Página que ve el cliente suspendido · se publica en el VPS',
+                      style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 11)),
+                ],
+              ),
+            ),
+            const Icon(Icons.chevron_right_rounded, color: _C.textSec, size: 20),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildNoSoportado() {
     return _banner(
       icon: Icons.devices_other_rounded,
@@ -688,12 +835,16 @@ class _VpnWidgetState extends State<VpnWidget> {
 
   // ── Acceso al panel del MikroTik (WebFig) ─────────────────
   Widget _buildMikrotik() {
-    // Con netmap, el panel del MikroTik se abre por su IP virtual del túnel
-    // (ej. 192.168.1.1 → 10.10.15.1). Es idempotente si ya es virtual.
-    final ip = _usarNetmap
-        ? AntenasService.ipVirtual(_mikrotikIp.trim(), _redAntenas)
-        : _mikrotikIp.trim();
+    // La dirección que SIEMPRE responde por el túnel es la del MikroTik
+    // **dentro del túnel** (10.50.50.Y): está en los AllowedIPs del teléfono.
+    // Antes se abría la IP real (ej. 10.10.15.1), que sólo funciona si tu red
+    // local es la misma subred del túnel → "registró pero no entra al MikroTik".
+    // Fallback: netmap → su IP virtual del túnel; sin netmap → la IP real.
+    final porTunel = _mikrotikTunelIp.trim().isNotEmpty;
+    final ip =
+        porTunel ? _mikrotikTunelIp.trim() : (_usarNetmap ? AntenasService.ipVirtual(_mikrotikIp.trim(), _redAntenas) : _mikrotikIp.trim());
     final configurado = ip.isNotEmpty;
+    final aviso = _avisoSubred;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -747,7 +898,7 @@ class _VpnWidgetState extends State<VpnWidget> {
                               style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 14, fontWeight: FontWeight.w700)),
                           const SizedBox(height: 4),
                           Text(
-                            configurado ? ip : 'Sin IP configurada · toca para configurar',
+                            configurado ? (porTunel ? '$ip · por el túnel' : ip) : 'Sin IP configurada · toca para configurar',
                             style: GoogleFonts.spaceGrotesk(color: configurado ? _C.textSec : _C.warning, fontSize: 12),
                           ),
                         ],
@@ -765,6 +916,32 @@ class _VpnWidgetState extends State<VpnWidget> {
             ),
           ),
         ),
+        // Aviso de subred: sin netmap tu red local tiene que ser la MISMA
+        // subred del túnel; si no, las antenas (y el panel en su IP real) no se
+        // alcanzan nunca por el túnel.
+        if (aviso != null)
+          Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: _C.warning.withOpacity(0.08),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: _C.warning.withOpacity(0.25)),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(Icons.warning_amber_rounded, color: _C.warning, size: 18),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    aviso,
+                    style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 11, height: 1.35),
+                  ),
+                ),
+              ],
+            ),
+          ),
       ],
     );
   }
@@ -927,12 +1104,8 @@ class _VpnWidgetState extends State<VpnWidget> {
                           controller: ctrlIp,
                           keyboardType: TextInputType.number,
                           decoration: InputDecoration(
-                            labelText: _usarNetmap
-                                ? 'IP real (en tu red local)'
-                                : 'IP (en la subred de antenas)',
-                            hintText: _usarNetmap
-                                ? 'Ej: 192.168.1.20'
-                                : 'Ej: 10.10.15.20',
+                            labelText: _usarNetmap ? 'IP real (en tu red local)' : 'IP (en la subred de antenas)',
+                            hintText: _usarNetmap ? 'Ej: 192.168.1.20' : 'Ej: 10.10.15.20',
                           ),
                         ),
                       ),
@@ -1014,10 +1187,10 @@ class _VpnWidgetState extends State<VpnWidget> {
         usuario: ctrlUsuario.text,
         clave: ctrlClave.text,
       );
-      // Si el portal (hotspot) está activo (portalMorosos: true), blindamos la
-      // IP de la sectorial del portal cautivo para que su interfaz web cargue
-      // igual que la de los clientes al día. El VPS lo encola y el scheduler
-      // del MikroTik crea el ip-binding type=bypassed en el próximo ciclo.
+      // Blindaje de la sectorial: así su interfaz web carga igual que la de
+      // los clientes al día (ip-binding type=bypassed por la cola del VPS).
+      // `blindarIpDelPortal` respeta el switch *Portal de pago para morosos*:
+      // con el portal apagado NO manda nada (no se toca el hotspot).
       unawaited(VpsService.blindarIpDelPortal(nombre: nombre, ip: ip));
       _snack(existente == null ? 'Sectorial registrado' : 'Sectorial actualizado', _C.success, Icons.check_circle_rounded);
     } catch (e) {
@@ -1168,8 +1341,7 @@ class _VpnWidgetState extends State<VpnWidget> {
   /// Prueba si la antena responde por el túnel (http/https) y explica el fallo.
   Future<void> _probarAntena(AntenaModel antena, String ipAbrir) async {
     if (_status != VpnStatus.connected) {
-      _snack('Activá el túnel para poder probar la antena', _C.warning,
-          Icons.warning_rounded);
+      _snack('Activá el túnel para poder probar la antena', _C.warning, Icons.warning_rounded);
       return;
     }
     if (_probandoIp != null) return;
@@ -1178,8 +1350,7 @@ class _VpnWidgetState extends State<VpnWidget> {
     if (!mounted) return;
     setState(() => _probandoIp = null);
     if (r.ok) {
-      _snack('✅ ${antena.nombre} respondió en $ipAbrir (${r.detalle})',
-          _C.success, Icons.check_circle_rounded);
+      _snack('✅ ${antena.nombre} respondió en $ipAbrir (${r.detalle})', _C.success, Icons.check_circle_rounded);
       return;
     }
     _snack(
@@ -1195,8 +1366,7 @@ class _VpnWidgetState extends State<VpnWidget> {
   }
 
   Widget _buildAntenaTile(AntenaModel antena) {
-    final abierta = antena.esAccesible &&
-        antena.ipValidaVpn(redTunel: _redAntenas, netmap: _usarNetmap);
+    final abierta = antena.esAccesible && antena.ipValidaVpn(redTunel: _redAntenas, netmap: _usarNetmap);
     // IP con la que se abre el equipo (virtual si el MikroTik usa netmap).
     final ipAbrir = antena.ipParaVpn(redTunel: _redAntenas, netmap: _usarNetmap);
     final estadoColor = antena.esAccesible ? _C.success : _C.danger;
@@ -1274,56 +1444,40 @@ class _VpnWidgetState extends State<VpnWidget> {
                       Text(antena.nombre,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: GoogleFonts.spaceGrotesk(
-                              color: _C.textPri,
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w700)),
+                          style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 14.5, fontWeight: FontWeight.w700)),
                       const SizedBox(height: 2),
                       Text(
                         subDetalle.isEmpty ? tipo : '$subDetalle · $tipo',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: GoogleFonts.spaceGrotesk(
-                            color: esSectorial ? _C.purple : _C.primary,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 0.3),
+                            color: esSectorial ? _C.purple : _C.primary, fontSize: 10, fontWeight: FontWeight.w700, letterSpacing: 0.3),
                       ),
                       const SizedBox(height: 3),
                       Row(
                         children: [
-                          Icon(Icons.lan_rounded,
-                              color: _C.textSec.withOpacity(0.6), size: 12),
+                          Icon(Icons.lan_rounded, color: _C.textSec.withOpacity(0.6), size: 12),
                           const SizedBox(width: 4),
                           Flexible(
-                            child: Text(
-                                _usarNetmap ? '${antena.ip} → $ipAbrir' : antena.ip,
-                                overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.spaceGrotesk(
-                                    color: _C.textSec, fontSize: 11.5)),
+                            child: Text(_usarNetmap ? '${antena.ip} → $ipAbrir' : antena.ip,
+                                overflow: TextOverflow.ellipsis, style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 11.5)),
                           ),
-                          if (!antena.ipValidaVpn(
-                              redTunel: _redAntenas, netmap: _usarNetmap)) ...[
+                          if (!antena.ipValidaVpn(redTunel: _redAntenas, netmap: _usarNetmap)) ...[
                             const SizedBox(width: 6),
                             Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 6, vertical: 1),
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
                               decoration: BoxDecoration(
                                 color: _C.warning.withOpacity(0.15),
                                 borderRadius: BorderRadius.circular(6),
                               ),
-                              child: Text('fuera de rango',
-                                  style: GoogleFonts.spaceGrotesk(
-                                      color: _C.warning, fontSize: 9)),
+                              child: Text('fuera de rango', style: GoogleFonts.spaceGrotesk(color: _C.warning, fontSize: 9)),
                             ),
                           ],
                           // ── Probar conexión con esta antena (por el túnel) ──
                           if (abierta) ...[
                             const SizedBox(width: 6),
                             InkWell(
-                              onTap: _probandoIp == null
-                                  ? () => _probarAntena(antena, ipAbrir)
-                                  : null,
+                              onTap: _probandoIp == null ? () => _probarAntena(antena, ipAbrir) : null,
                               borderRadius: BorderRadius.circular(6),
                               child: Container(
                                 padding: const EdgeInsets.all(4),
@@ -1332,13 +1486,8 @@ class _VpnWidgetState extends State<VpnWidget> {
                                   borderRadius: BorderRadius.circular(6),
                                 ),
                                 child: _probandoIp == ipAbrir
-                                    ? const SizedBox(
-                                        width: 12,
-                                        height: 12,
-                                        child: CircularProgressIndicator(
-                                            strokeWidth: 1.6))
-                                    : const Icon(Icons.network_check_rounded,
-                                        size: 13, color: _C.primary),
+                                    ? const SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 1.6))
+                                    : const Icon(Icons.network_check_rounded, size: 13, color: _C.primary),
                               ),
                             ),
                           ],
@@ -1354,8 +1503,7 @@ class _VpnWidgetState extends State<VpnWidget> {
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     Container(
-                      padding:
-                          const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                       decoration: BoxDecoration(
                         color: estadoColor.withOpacity(0.12),
                         borderRadius: BorderRadius.circular(20),
@@ -1373,10 +1521,7 @@ class _VpnWidgetState extends State<VpnWidget> {
                           ),
                           const SizedBox(width: 4),
                           Text(antena.estado,
-                              style: GoogleFonts.spaceGrotesk(
-                                  color: estadoColor,
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.w700)),
+                              style: GoogleFonts.spaceGrotesk(color: estadoColor, fontSize: 9.5, fontWeight: FontWeight.w700)),
                         ],
                       ),
                     ),
@@ -1393,8 +1538,7 @@ class _VpnWidgetState extends State<VpnWidget> {
                                 color: _C.surfaceDim,
                                 borderRadius: BorderRadius.circular(8),
                               ),
-                              child: const Icon(Icons.edit_rounded,
-                                  color: _C.textSec, size: 15),
+                              child: const Icon(Icons.edit_rounded, color: _C.textSec, size: 15),
                             ),
                           ),
                           const SizedBox(width: 6),
@@ -1406,8 +1550,7 @@ class _VpnWidgetState extends State<VpnWidget> {
                                 color: _C.danger.withOpacity(0.08),
                                 borderRadius: BorderRadius.circular(8),
                               ),
-                              child: Icon(Icons.delete_outline_rounded,
-                                  color: _C.danger.withOpacity(0.8), size: 15),
+                              child: Icon(Icons.delete_outline_rounded, color: _C.danger.withOpacity(0.8), size: 15),
                             ),
                           ),
                         ],

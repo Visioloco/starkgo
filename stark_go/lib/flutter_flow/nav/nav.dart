@@ -14,6 +14,8 @@ import 'package:stark_go/pages/Registro/registro_widget.dart';
 import 'package:stark_go/pages/reporte_consumo/reporte_consumo_widget.dart';
 // ── NUEVA página Evolution API ✅ ─────────────────────────────────────────────
 import 'package:stark_go/pages/config_evolution_api/config_evolution_api_widget.dart';
+// ── NUEVA página Mensaje masivo (Evolution API) ──────────────────────────────
+import 'package:stark_go/pages/mensaje_masivo/mensaje_masivo_widget.dart';
 // ── CONEXIÓN LOCAL MIKROTIK (NUEVO) ──────────────────────────────────────────
 import 'package:stark_go/pages/config_mikrotik_local/conectar_mikrotik_local_widget.dart';
 import 'package:stark_go/pages/config_mikrotik_local/dashboard_local_widget.dart';
@@ -271,6 +273,13 @@ GoRouter createRouter(AppStateNotifier appStateNotifier) => GoRouter(
               name: ConfigEvolutionApiWidget.routeName,
               path: ConfigEvolutionApiWidget.routePath,
               builder: (context, params) => const ConfigEvolutionApiWidget(),
+            ),
+
+            // ── MENSAJE MASIVO · WhatsApp (Evolution API) ──────────────────
+            FFRoute(
+              name: MensajeMasivoWidget.routeName,
+              path: MensajeMasivoWidget.routePath,
+              builder: (context, params) => const MensajeMasivoWidget(),
             ),
 
             // ── CONFIG FACTURACIÓN ✅ NUEVO ──────────────────────────────────

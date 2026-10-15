@@ -5,6 +5,7 @@ import 'package:stark_go/pages/lista_equipos/lista_equipos_widget.dart';
 import 'package:stark_go/pages/lista_starlinks/lista_starlinks_widget.dart';
 import 'package:stark_go/pages/planes/planes_widget.dart';
 import 'package:stark_go/pages/config_evolution_api/config_evolution_api_widget.dart';
+import 'package:stark_go/pages/mensaje_masivo/mensaje_masivo_widget.dart';
 import 'package:stark_go/pages/crear_cuenta/crear_cuenta_widget.dart';
 import 'package:stark_go/pages/config_facturacion/config_facturacion_widget.dart';
 import 'package:stark_go/pages/config_velocidades/config_velocidades_widget.dart';
@@ -19,12 +20,12 @@ import 'package:stark_go/widgets/consumo_widgets.dart';
 import 'package:stark_go/theme/app_theme.dart';
 import 'package:stark_go/widgets/day_background.dart';
 import 'package:stark_go/pages/reporte_consumo/reporte_consumo_widget.dart';
-import 'package:stark_go/pages/leases_mikrotik/leases_mikrotik_widget.dart';
 import 'package:stark_go/pages/completar_perfil/completar_perfil_widget.dart';
 import 'package:stark_go/pages/finanzas/finanzas_widget.dart';
 import 'package:stark_go/services/bienvenida_service.dart';
 import 'package:stark_go/services/dispositivo_service.dart';
 import 'package:stark_go/services/mora_automatica_service.dart';
+import 'package:stark_go/services/perfil_usuario_service.dart';
 import 'dart:ui' as ui;
 
 // ✅ CONEXIÓN LOCAL MIKROTIK
@@ -1014,9 +1015,18 @@ class _HomeWidgetState extends State<HomeWidget> with TickerProviderStateMixin, 
   Future<void> _verificarMembresia() async {
     if (_uid.isEmpty) return;
     try {
-      final doc = await FirebaseFirestore.instance.collection('user').doc(_uid).get();
-      final data = doc.data();
-      if (data == null) return;
+      // Se usa el servicio de perfil en lugar de leer el documento a mano:
+      // además de traer la membresía, COMPLETA en Firestore los campos que
+      // falten (los documentos que crea `maybeCreateUser()` al entrar con
+      // Google vienen sólo con uid/email/display_name/photo_url) y hereda la
+      // membresía vigente si el mismo correo ya había pagado en otra cuenta.
+      // Así una sesión ya iniciada también se auto-repara sin volver a
+      // entrar, y no hay que editar nada a mano en Firebase.
+      final data = await PerfilUsuarioService.asegurarPerfil(
+        uid: _uid,
+        email: currentUserEmail,
+      );
+      if (data.isEmpty) return;
 
       String tipo = '';
       final planMap = data['plan'];
@@ -2267,17 +2277,9 @@ class _HomeWidgetState extends State<HomeWidget> with TickerProviderStateMixin, 
                             context.pushNamed(ListaEquiposWidget.routeName);
                           },
                         ),
-                        // 📌 Ver la IP que el MikroTik le dio a una antena
-                        // (leases DHCP) y usarla al crear el cliente.
-                        _DrawerItem(
-                          icon: Icons.wifi_find_rounded,
-                          label: 'IPs del MikroTik',
-                          iconColor: AppColors.accent,
-                          onTap: () {
-                            _toggleDrawer();
-                            context.pushNamed(LeasesMikrotikWidget.routeName);
-                          },
-                        ),
+                        // 📌 «IPs del MikroTik» (leases DHCP) se movió a la página
+                        // **VPN · Antenas**: es parte del trabajo con el router y
+                        // las antenas (ver `vpn_widget.dart`), no del menú.
                         _DrawerItem(
                           icon: Icons.satellite_alt_rounded,
                           label: 'Starlinks',
@@ -2432,6 +2434,15 @@ class _HomeWidgetState extends State<HomeWidget> with TickerProviderStateMixin, 
                             _toggleDrawer();
                             await context.pushNamed(ConfigFacturacionWidget.routeName);
                             _cargarConfigFacturacion();
+                          },
+                        ),
+                        _DrawerItem(
+                          icon: Icons.campaign_rounded,
+                          label: 'Mensaje masivo',
+                          iconColor: AppColors.brand,
+                          onTap: () {
+                            _toggleDrawer();
+                            context.pushNamed(MensajeMasivoWidget.routeName);
                           },
                         ),
                       ],
@@ -2956,23 +2967,20 @@ class _HomeWidgetState extends State<HomeWidget> with TickerProviderStateMixin, 
             child: FutureBuilder<DocumentSnapshot>(
               future: _uid.isEmpty ? null : FirebaseFirestore.instance.collection('user').doc(_uid).get(),
               builder: (context, snap) {
-                final nombre =
-                    snap.hasData && snap.data!.exists ? (snap.data!.data() as Map<String, dynamic>)['nombre'] ?? 'Usuario' : 'Usuario';
+                final datos = snap.hasData && snap.data!.exists ? (snap.data!.data() as Map<String, dynamic>?) : null;
+                // Nombre dinámico de quien tiene la sesión abierta (nombre + apellido).
+                final nombre = '${datos?['nombre'] ?? ''} ${datos?['apellido'] ?? ''}'.trim();
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('Bienvenido de nuevo', style: GoogleFonts.spaceGrotesk(color: AppColors.textMuted, fontSize: 12)),
+                    Text('Bienvenido Ingeniero', style: GoogleFonts.spaceGrotesk(color: AppColors.textMuted, fontSize: 12)),
                     const SizedBox(height: 2),
-                    Text.rich(TextSpan(children: [
-                      TextSpan(
-                        text: nombre,
-                        style: GoogleFonts.spaceGrotesk(color: AppColors.textPri, fontSize: 19, fontWeight: FontWeight.w800),
-                      ),
-                      TextSpan(
-                        text: '  ·  $_nombreEmpresa',
-                        style: GoogleFonts.spaceGrotesk(color: AppColors.textSec, fontSize: 13, fontWeight: FontWeight.w600),
-                      ),
-                    ])),
+                    Text(
+                      nombre.isEmpty ? 'Usuario' : nombre,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.spaceGrotesk(color: AppColors.textPri, fontSize: 19, fontWeight: FontWeight.w800),
+                    ),
                   ],
                 );
               },

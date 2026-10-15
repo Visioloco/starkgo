@@ -11,6 +11,7 @@ import 'package:http/http.dart' as http;
 import '../../plan_model.dart';
 import '../../services/pais_service.dart';
 import '../../services/precios_service.dart';
+import '../../services/soporte_service.dart';
 import '../Pago/pago_webview_page.dart';
 
 /// Métodos de pago disponibles para renovar la membresía.
@@ -47,7 +48,8 @@ class _C {
   static const Color textSec = Color(0xFF64748B);
   static const Color border = Color(0xFFE2E8F0);
   static const Color purple = Color(0xFF7C3AED);
-  static const Color whatsapp = Color(0xFF25D366);
+  static const Color whatsapp = SoporteService.whatsapp;
+  static const Color whatsappOscuro = SoporteService.whatsappOscuro;
 }
 
 class RenovarMembresiaWidget extends StatefulWidget {
@@ -903,7 +905,87 @@ class _RenovarMembresiaWidgetState extends State<RenovarMembresiaWidget> with Ti
         const SizedBox(height: 12),
         _buildAvisoSinPago(),
       ],
+      // ¿Ya pagaste y no se renovó tu membresía? Escríbenos por WhatsApp.
+      const SizedBox(height: 14),
+      _buildAyudaPago(),
     ]);
+  }
+
+  // ── Ayuda: pagó y no se le renovó la membresía ──
+  //    Botón directo al WhatsApp de soporte con el mensaje ya escrito, para
+  //    que el cliente no tenga que explicar el problema desde cero.
+  Widget _buildAyudaPago() {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 13, 14, 13),
+      decoration: BoxDecoration(
+        color: _C.whatsapp.withOpacity(0.08),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: _C.whatsapp.withOpacity(0.30)),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Icon(Icons.help_outline_rounded, color: _C.whatsapp, size: 18),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Text(
+              '¿Pagaste y no se renovó?',
+              style: GoogleFonts.dmSans(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w700),
+            ),
+          ),
+        ]),
+        const SizedBox(height: 6),
+        Text(
+          'Si ya hiciste la renovación y tu membresía sigue vencida, o el cobro no se reflejó, '
+          'escríbenos por WhatsApp y lo revisamos contigo.',
+          style: GoogleFonts.dmSans(color: Colors.white60, fontSize: 11.5, height: 1.35),
+        ),
+        const SizedBox(height: 11),
+        SizedBox(
+          width: double.infinity,
+          height: 48,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: const LinearGradient(
+                colors: [_C.whatsapp, _C.whatsappOscuro],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              ),
+              borderRadius: BorderRadius.circular(14),
+              boxShadow: [BoxShadow(color: _C.whatsapp.withOpacity(0.35), blurRadius: 14, offset: const Offset(0, 6))],
+            ),
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                onTap: _abrirSoporteWhatsApp,
+                borderRadius: BorderRadius.circular(14),
+                splashColor: Colors.white.withOpacity(0.12),
+                child: Center(
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    const Icon(Icons.chat_rounded, color: Colors.white, size: 18),
+                    const SizedBox(width: 9),
+                    Text(
+                      'Escribir a Fabián por WhatsApp',
+                      style: GoogleFonts.dmSans(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w700),
+                    ),
+                  ]),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ]),
+    );
+  }
+
+  // ── Abre WhatsApp con el mensaje de "renové y no se me activó" ──
+  Future<void> _abrirSoporteWhatsApp() async {
+    await SoporteService.abrirWhatsApp(
+      context,
+      SoporteService.mensajeProblemaPago(
+        correo: FirebaseAuth.instance.currentUser?.email,
+        plan: _planSel?.duracion,
+      ),
+    );
   }
 
   // ── Aviso: todavía no hay pasarela habilitada para este país ──

@@ -19,7 +19,38 @@ app.use(
 // ePayco notifica por `application/x-www-form-urlencoded` (igual que la
 // mayoría de pasarelas colombianas), así que hay que parsear ese formato.
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
-const colas = {};
+
+// ═══════════════════════════════════════════════════════════
+//  COLA DE COMANDOS RouterOS (Simple Queues / morosos / bindings / PPPoE)
+//
+//  La lógica y el estado viven en `./cola.js`: es un módulo sin
+//  dependencias, así se puede testear de verdad (el repo NO tiene
+//  `serviceAccountKey.json`, por eso este archivo no se puede cargar
+//  desde un test).
+//
+//      cd functions  &&  npm test      →  cola.test.js
+//
+//  Todo lo que se manda al MikroTik se genera ahí: si un test falla,
+//  el router recibe un comando distinto al esperado.
+// ═══════════════════════════════════════════════════════════
+const {
+  enVuelo,
+  ultimaConfirmacion,
+  COLA_TTL_MS,
+  _ros,
+  _rosIp,
+  encolar,
+  descartarPendiente,
+  tomarLote,
+  confirmarLote,
+  estadoCola,
+  diagnosticoCola,
+  resumenColas,
+  construirComandos,
+  esIpValida,
+  esVelocidadValida,
+  prepararComando,
+} = require('./cola');
 
 // ═══════════════════════════════════════════════════════════
 //  CREDENCIALES — NUNCA en el código ni en git (el repo es público)
@@ -52,64 +83,6 @@ const CACHE_MS = 5 * 60 * 1000;
 // Si llega una apikey que NO está en el cache, se fuerza un refresco (como
 // máximo uno cada REFRESCO_MIN_MS) para no rechazar claves nuevas.
 const REFRESCO_MIN_MS = 10 * 1000;
-// ─────────────────────────────────────────────────────────────
-//  ENTREGA CONFIRMADA DE LA COLA (Simple Queues / bindings / PPPoE)
-//
-//  ANTES: /cola vaciaba la cola apenas el MikroTik la DESCARGABA. Si el
-//  /import fallaba (una sola línea con error corta TODO el archivo) los
-//  comandos se perdían para siempre → la Simple Queue y el ip-binding
-//  nunca se creaban y no había forma de enterarse.
-//
-//  AHORA: el lote queda "en vuelo" y sólo se borra cuando el MikroTik
-//  confirma con GET /cola/ack. La línea de confirmación va SIEMPRE al
-//  final del .rsc: si el /import se corta antes, no hay ack y el VPS
-//  reenvía el lote completo en el próximo ciclo. Como todos los comandos
-//  son idempotentes, reenviarlos no rompe nada.
-// ─────────────────────────────────────────────────────────────
-const enVuelo = {};            // apikey → { token, cmds, enviadoEn }
-const ultimaConfirmacion = {}; // apikey → timestamp (ms) del último ack
-// Si el MikroTik no confirma en este plazo, el lote se re-encola y se
-// reenvía. Debe ser mayor que el intervalo del scheduler (1-5 min).
-const COLA_TTL_MS = Number(process.env.COLA_TTL_MS || 10 * 60 * 1000);
-
-// ═══════════════════════════════════════════════════════════
-//  SANITIZADO DE VALORES RouterOS
-//  Un nombre con comillas, "$", ";" o un salto de línea rompía el
-//  /import COMPLETO en el MikroTik. Todos los valores que se
-//  interpolan en un comando pasan por acá.
-// ═══════════════════════════════════════════════════════════
-
-// Texto seguro para name=/comment= (sin comillas ni $ ni saltos).
-function _ros(valor, max = 64) {
-  return String(valor == null ? '' : valor)
-    .replace(/[\r\n]+/g, ' ')
-    .replace(/["$;\\`{}]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, max);
-}
-
-// IPv4 válida o '' (nunca se mete basura en target=/address=).
-function _rosIp(ip) {
-  const s = String(ip == null ? '' : ip).trim();
-  return /^(\d{1,3}\.){3}\d{1,3}$/.test(s) ? s : '';
-}
-
-// MAC válida normalizada (AA:BB:CC:DD:EE:FF) o ''.
-// Acepta cualquier separador (- . : espacio) porque el MikroTik las muestra
-// distinto según la pantalla: se normaliza antes de meterla en un comando.
-function _rosMac(mac) {
-  const s = String(mac == null ? '' : mac).trim().toUpperCase().replace(/[^0-9A-F]/g, '');
-  if (s.length !== 12) return '';
-  return s.match(/.{2}/g).join(':');
-}
-
-// Velocidad RouterOS válida (ej: 5M, 10M, 1.5M, 768k) o null.
-function _rosRate(v) {
-  const s = String(v == null ? '' : v).trim();
-  return /^[0-9]+(\.[0-9]+)?[kKmMgG]?$/.test(s) ? s : null;
-}
-
 
 // Recarga el set de apikeys válidas desde `config_mikrotik.vpsApiKey`.
 async function refrescarApikeys() {
@@ -145,196 +118,19 @@ async function validarApikey(apikey) {
   return apikeysValidas.has(apikey);
 }
 
-function encolar(apikey, cmd) {
-  if (!colas[apikey]) colas[apikey] = [];
-  const ip = String(cmd.ip || '');
-  const mac = String(cmd.mac || '');
-  const yaEsta = colas[apikey].some(
-    (c) =>
-      c.nombre === cmd.nombre &&
-      c.accion === cmd.accion &&
-      String(c.ip || '') === ip &&
-      String(c.mac || '') === mac
-  );
-  if (!yaEsta) colas[apikey].push({ ...cmd, fecha: new Date() });
-}
-
-// Construye target/max-limit + ráfagas (burst) de una Simple Queue.
-// Los valores de ráfaga llegan opcionales desde /limitar y se validan con un
-// patrón estricto para no inyectar comandos extra al RouterOS.
-function _colaBaseQueue(c) {
-  const rateVal = _rosRate;
-  const tiempoVal = /^\d{1,3}$/.test(String(c.tiempo || '')) ? String(c.tiempo) : null;
-  // ── ORDEN DE LA VELOCIDAD (compatibilidad app vieja / nueva) ──
-  // RouterOS escribe `max-limit` (y `burst-limit`) como SUBIDA/BAJADA
-  // (upload/download desde el punto de vista del cliente).
-  //   · App NUEVA → manda `ordenVelocidad: 'subida-bajada'` y sus campos
-  //     `subida`/`bajada` con el significado real.
-  //   · App VIEJA (todavía instalada en algún teléfono) → NO manda el campo y
-  //     además mandaba los valores INVERTIDOS (su `bajada` traía la subida).
-  //     Se respeta ese orden para que no se den vuelta los megas mientras se
-  //     actualiza la APK.
-  const ordenNuevo = String(c.ordenVelocidad || '') === 'subida-bajada';
-  const subida = rateVal(ordenNuevo ? c.subida : c.bajada) || '1M';
-  const bajada = rateVal(ordenNuevo ? c.bajada : c.subida) || subida;
-  // IMPORTANTE: el orden de la ráfaga coincide con el max-limit de la app
-  // (primero el valor SUBIDA de la velocidad). Ej: burst-limit=2M/6M.
-  const bB = rateVal(c.burstSubida);
-  const bS = rateVal(c.burstBajada);
-  const uB = rateVal(c.umbralSubida);
-  const uS = rateVal(c.umbralBajada);
-  const burst =
-    bB && bS && uB && uS && tiempoVal
-      ? ` burst-limit=${bB}/${bS} burst-threshold=${uB}/${uS} burst-time=${tiempoVal}`
-      : '';
-  return `target=${_rosIp(c.ip)}/32 max-limit=${subida}/${bajada}${burst}`;
-}
-
-// Convierte el lote pendiente en comandos RouterOS IDEMPOTENTES.
-// Idempotente = se puede reenviar sin efectos secundarios: los reintentos
-// de /cola no duplican address-list, bindings ni Simple Queues.
-function construirComandos(pendientes) {
-  return (pendientes || [])
-    .map((c) => {
-      const nombre = _ros(c.nombre || c.usuario);
-      const ip = _rosIp(c.ip);
-      if (c.accion === 'bloquear') {
-        if (!ip) return '';
-        return `:if ([:len [/ip firewall address-list find where address="${ip}" and list="morosos"]] = 0) do={ /ip firewall address-list add list=morosos address="${ip}" comment="${nombre}" }`;
-      }
-      if (c.accion === 'desbloquear') {
-        const buscar = ip ? `address="${ip}"` : (nombre ? `comment="${nombre}"` : '');
-        if (!buscar) return '';
-        return `:if ([:len [/ip firewall address-list find where ${buscar}]] > 0) do={ /ip firewall address-list remove [find where ${buscar}] }`;
-      }
-      // Portal de pago para morosos: quitamos el "bypass" del hotspot para que
-      // esa IP quede cautiva (ve el login/portal). Si no existe binding, no hace nada.
-      if (c.accion === 'hotspot-bloquear') {
-        const buscar = ip ? `address="${ip}"` : (nombre ? `comment="StarkGo ${nombre}"` : '');
-        if (!buscar) return '';
-        const quitarBinding = `:if ([:len [/ip hotspot ip-binding find where ${buscar}]] > 0) do={ /ip hotspot ip-binding remove [find where ${buscar}] }`;
-        // Si el cliente tenía una sesión de hotspot YA autenticada (ficha o
-        // login en el portal), la cortamos para que el corte y el portal
-        // cautivo sean inmediatos y no espere a que caduque la sesión.
-        if (!ip) return quitarBinding;
-        const cortarSesion = `:if ([:len [/ip hotspot active find where address="${ip}"]] > 0) do={ /ip hotspot active remove [find where address="${ip}"] }`;
-        return `${quitarBinding}\r\n${cortarSesion}`;
-      }
-      // Portal de pago: al reactivar el cliente le restauramos el bypass para que
-      // navegue normal sin pasar por el portal.
-      if (c.accion === 'hotspot-desbloquear') {
-        if (!ip) return '';
-        return `:if ([:len [/ip hotspot ip-binding find where address="${ip}"]] = 0) do={ /ip hotspot ip-binding add address="${ip}" type=bypassed comment="StarkGo ${nombre}" }`;
-      }
-      // 🛡️ BLINDAJE DEL ADMINISTRADOR (mi teléfono).
-      // Mientras creás fichas o configurás el hotspot, tu equipo queda
-      // "bypassed": el portal cautivo NO le pide ficha/PIN y podés seguir
-      // trabajando sin loguearte. Acepta IP y/o MAC:
-      //   · con MAC el blindaje sobrevive a los cambios de IP del DHCP,
-      //   · con IP funciona igual (útil si el celular tiene MAC aleatoria).
-      // Además queda en la address-list `starkgo_admin` para auditoría/reglas.
-      if (c.accion === 'hotspot-blindar-admin') {
-        const mac = _rosMac(c.mac);
-        if (!ip && !mac) return '';
-        const quien = nombre || 'admin';
-        const attrs = [ip ? `address="${ip}"` : '', mac ? `mac-address="${mac}"` : '']
-          .filter(Boolean)
-          .join(' ');
-        const buscar = mac ? `mac-address="${mac}"` : `address="${ip}"`;
-        const lineas = [
-          `:if ([:len [/ip hotspot ip-binding find where ${buscar}]] = 0) do={ /ip hotspot ip-binding add ${attrs} type=bypassed comment="StarkGo ADMIN ${quien}" }`,
-        ];
-        if (ip) {
-          lineas.push(
-            `:if ([:len [/ip firewall address-list find where address="${ip}" and list="starkgo_admin"]] = 0) do={ /ip firewall address-list add list=starkgo_admin address="${ip}" comment="StarkGo ADMIN ${quien}" }`
-          );
-        }
-        return lineas.join('\r\n');
-      }
-      // 📌 MARCAR EL LEASE (DHCP) DE UN CLIENTE.
-      // Deja la IP de la antena: ESTÁTICA (así el DHCP no se la cambia),
-      // con comentario `StarkGo <cliente>` y en la address-list `starkgo`.
-      // Todo en UNA línea: el /import del MikroTik se corta si una línea falla.
-      // Idempotente: si ya es estática no la vuelve a convertir, y si la IP ya
-      // está en la lista no la duplica.
-      if (c.accion === 'marcarLease') {
-        if (!ip) return '';
-        const quien = nombre || 'cliente';
-        const buscarLease =
-          `:local lid [/ip dhcp-server lease find where address="${ip}"]; ` +
-          `:if ([:len $lid] > 0) do={ ` +
-          `:if ([:tostr [/ip dhcp-server lease get $lid dynamic]] = "true") do={ /ip dhcp-server lease make-static $lid }; ` +
-          `/ip dhcp-server lease set $lid comment="StarkGo ${quien}" }`;
-        const enLista =
-          `:if ([:len [/ip firewall address-list find where address="${ip}" and list="starkgo"]] = 0) do={ ` +
-          `/ip firewall address-list add list=starkgo address="${ip}" comment="StarkGo ${quien}" }`;
-        return `${buscarLease}\r\n${enLista}`;
-      }
-      // Simple Queue por IP de antena (nombre = cliente). Idempotente:
-      // si ya existe la actualiza, si no la crea.
-      if (c.accion === 'limitarMegas') {
-        if (!ip || !nombre) return '';
-        const base = _colaBaseQueue(c);
-        return `:if ([:len [/queue simple find name="${nombre}"]] > 0) do={ /queue simple set [find name="${nombre}"] ${base} } else={ /queue simple add name="${nombre}" ${base} }`;
-      }
-      if (c.accion === 'pppoeCrear') {
-        const usuario = _ros(c.usuario, 64);
-        const perfil = _ros(c.perfil, 64) || `starkgo_${usuario}`;
-        const clave = _ros(c.clave, 64);
-        const subidaP = _rosRate(c.subida) || '1M';
-        const bajadaP = _rosRate(c.bajada) || subidaP;
-        if (!usuario || !clave) return '';
-        const crearSecreto = `:if ([:len [/ppp secret find name="${usuario}"]] > 0) do={ /ppp secret set [find name="${usuario}"] password="${clave}" profile="${perfil}" comment="${nombre}" } else={ /ppp secret add name="${usuario}" password="${clave}" service=pppoe profile="${perfil}" comment="${nombre}" }`;
-        const crearPerfil = `:if ([:len [/ppp profile find name="${perfil}"]] > 0) do={ /ppp profile set [find name="${perfil}"] rate-limit="${subidaP}/${bajadaP}" } else={ /ppp profile add name="${perfil}" rate-limit="${subidaP}/${bajadaP}" local-address=192.168.100.1 remote-address=pool-pppoe }`;
-        return `${crearPerfil}\r\n${crearSecreto}`;
-      }
-      if (c.accion === 'pppoeEliminar') {
-        const usuario = _ros(c.usuario, 64);
-        if (!usuario) return '';
-        return `:if ([:len [/ppp secret find name="${usuario}"]] > 0) do={ /ppp secret remove [find name="${usuario}"] }`;
-      }
-      return '';
-    })
-    .filter(Boolean)
-    .join('\r\n');
-}
-
 // GET /cola → entrega el lote en vuelo (o el nuevo) + la línea de confirmación.
 app.get('/cola', async (req, res) => {
   const { apikey } = req.query;
   const valida = await validarApikey(apikey);
   if (!valida) return res.status(401).send('');
 
-  const ahora = Date.now();
-  let lote = enVuelo[apikey] || null;
-
-  // Lote viejo sin confirmar = el /import del MikroTik NO terminó:
-  // lo devolvemos a la cola pendiente para no perder los comandos.
-  if (lote && ahora - lote.enviadoEn > COLA_TTL_MS) {
+  // Toda la lógica del lote (reintento por TTL, tomar lo pendiente y sumar
+  // lo que entró mientras estaba en vuelo) vive en ./cola.js y está testeada.
+  const { lote, reintentado, sumados } = tomarLote(apikey, Date.now());
+  if (reintentado)
     console.log(`[COLA] ${String(apikey).substring(0, 12)} sin confirmar → reintento`);
-    colas[apikey] = [...(colas[apikey] || []), ...lote.cmds];
-    delete enVuelo[apikey];
-    lote = null;
-  }
-
-  // Tomamos TODO lo pendiente como un único lote en vuelo.
-  if (!lote && (colas[apikey] || []).length > 0) {
-    lote = {
-      token: `${ahora}x${Math.random().toString(36).slice(2, 8)}`,
-      cmds: colas[apikey].splice(0),
-      enviadoEn: ahora,
-    };
-    enVuelo[apikey] = lote;
-  }
-
-  // Si entró algo NUEVO mientras el lote estaba en vuelo, se suma al mismo
-  // lote: así no tiene que esperar un ciclo entero para llegar al router.
-  // (Los comandos son idempotentes, reenviarlos es inofensivo.)
-  if (lote && (colas[apikey] || []).length > 0) {
-    const nuevos = colas[apikey].splice(0);
-    lote.cmds = [...lote.cmds, ...nuevos];
-    console.log(`[COLA] ${String(apikey).substring(0, 12)} +${nuevos.length} comando(s) al lote en vuelo`);
-  }
+  if (sumados > 0)
+    console.log(`[COLA] ${String(apikey).substring(0, 12)} +${sumados} comando(s) al lote en vuelo`);
 
   let cuerpo = lote ? construirComandos(lote.cmds) : '';
 
@@ -358,17 +154,11 @@ app.get('/cola/ack', async (req, res) => {
   const { apikey, token } = req.query;
   const valida = await validarApikey(apikey);
   if (!valida) return res.status(401).json({ error: 'No autorizado' });
-  const lote = enVuelo[apikey];
-  if (!lote) return res.json({ ok: true, comandos: 0, detalle: 'sin lote en vuelo' });
-  if (!token || String(token) !== lote.token) {
-    // Ack viejo (de un lote anterior): NO borramos el lote actual.
-    return res.json({ ok: false, detalle: 'token no coincide' });
-  }
-  const cuantos = lote.cmds.length;
-  delete enVuelo[apikey];
-  ultimaConfirmacion[apikey] = Date.now();
-  console.log(`[COLA] ${String(apikey).substring(0, 12)} confirmada (${cuantos} comandos)`);
-  res.json({ ok: true, comandos: cuantos });
+  // El token viejo NO borra el lote actual (esa regla vive en ./cola.js).
+  const r = confirmarLote(apikey, token);
+  if (r.ok && r.comandos > 0)
+    console.log(`[COLA] ${String(apikey).substring(0, 12)} confirmada (${r.comandos} comandos)`);
+  res.json(r);
 });
 
 // GET /cola/estado → diagnóstico para la app (¿se aplicó en el router?).
@@ -376,35 +166,63 @@ app.get('/cola/estado', async (req, res) => {
   const { apikey } = req.query;
   const valida = await validarApikey(apikey);
   if (!valida) return res.status(401).json({ error: 'No autorizado' });
-  const lote = enVuelo[apikey] || null;
-  res.json({
-    ok: true,
-    pendientes: (colas[apikey] || []).length,
-    enVuelo: lote
-      ? {
-          comandos: lote.cmds.length,
-          enviadoEn: new Date(lote.enviadoEn).toISOString(),
-          edadSegundos: Math.round((Date.now() - lote.enviadoEn) / 1000),
-        }
-      : null,
-    ultimaConfirmacion: ultimaConfirmacion[apikey]
-      ? new Date(ultimaConfirmacion[apikey]).toISOString()
-      : null,
-    ttlSegundos: Math.round(COLA_TTL_MS / 1000),
-  });
+  res.json(estadoCola(apikey));
 });
 
-app.post('/bloquear', async (req, res) => {
-  const { apikey, ip, nombre, portal } = req.body;
+// GET /cola/diag → el DETALLE: qué comandos hay encolados y el texto RouterOS
+// exacto (el .rsc) que el MikroTik intenta importar. Responde de una:
+//   · ¿llegó el comando al VPS?      → sí, está en `pendientes` o `enVuelo`
+//   · ¿el router lo bajó?            → `enVuelo.entregas` > 0
+//   · ¿se aplicó en el router?       → `historial[].confirmado` / `ultimaConfirmacion`
+// Si `entregas` sube y nunca hay confirmación, el `/import` está fallando en
+// el RouterOS: se puede copiar el `rsc` y pegarlo a mano para ver la línea.
+app.get('/cola/diag', async (req, res) => {
+  const { apikey } = req.query;
   const valida = await validarApikey(apikey);
   if (!valida) return res.status(401).json({ error: 'No autorizado' });
-  if (!ip || !nombre) return res.status(400).json({ error: 'Faltan datos' });
+  res.json(diagnosticoCola(apikey));
+});
+
+// POST /bloquear — CORTE del servicio de un cliente (address-list `morosos`).
+// La regla de firewall del MikroTik (chain=forward, src-address-list=morosos,
+// action=drop) es la que lo deja sin internet.
+//   · portal = true     → además lo deja CAUTIVO en el hotspot: ve el portal de
+//     pago (se usa para la mora, para que pueda pagar y reactivarse).
+//   · suspender = true  → SUSPENSIÓN TOTAL (cliente 'inactivo'): corta el
+//     servicio Y restaura el bypass del hotspot, así NO ve ni el portal de
+//     pago. El cliente queda sin ninguna clase de servicio ni mensajes.
+app.post('/bloquear', async (req, res) => {
+  const { apikey, ip, nombre, portal, suspender } = req.body;
+  const valida = await validarApikey(apikey);
+  if (!valida) return res.status(401).json({ error: 'No autorizado' });
+  if (!nombre) return res.status(400).json({ error: 'Faltan datos' });
+  // La IP tiene que ser una IPv4 REAL: si no, `construirComandos` devolvería
+  // '' (nada) y el VPS igual respondería ok:true → la app decía "suspendido"
+  // y el cliente seguía navegando. Mejor avisar.
+  if (!esIpValida(ip))
+    return res.status(400).json({
+      error: 'IP de antena inválida o vacía: revisá el campo IP antena del cliente',
+    });
+  // El corte real (drop) va SIEMPRE: es lo que deja al cliente sin servicio.
   encolar(apikey, { accion: 'bloquear', ip, nombre });
-  // Portal de pago opcional (portalMorosos=true): deja la IP cautiva en el hotspot.
-  if (portal === true || portal === 'true')
+
+  const total = suspender === true || suspender === 'true';
+  if (total) {
+    // Suspensión TOTAL ('inactivo'): el cliente no debe ver NADA, ni el portal
+    // de pago. Si venía de una mora había quedado pendiente un
+    // `hotspot-bloquear` (que le quita el bypass): ese se descarta y se encola
+    // lo contrario, para que el hotspot no lo intercepte y el firewall lo
+    // dropee: pantalla negra total, sin portal.
+    descartarPendiente(apikey, (c) => c.accion === 'hotspot-bloquear' && c.nombre === nombre);
+    encolar(apikey, { accion: 'hotspot-desbloquear', ip, nombre });
+  } else if (portal === true || portal === 'true') {
+    // Portal de pago opcional (portalMorosos=true): deja la IP cautiva en el hotspot.
     encolar(apikey, { accion: 'hotspot-bloquear', ip, nombre });
-  console.log(`[${apikey.substring(0,12)}] BLOQUEAR: ${nombre}`);
-  res.json({ ok: true });
+  }
+  console.log(
+    `[${String(apikey).substring(0,12)}] ${total ? 'SUSPENSION TOTAL' : 'BLOQUEAR'}: ${nombre} (${_rosIp(ip)})`
+  );
+  res.json({ ok: true, suspender: total });
 });
 
 app.post('/desbloquear', async (req, res) => {
@@ -416,7 +234,7 @@ app.post('/desbloquear', async (req, res) => {
   // Portal de pago opcional: restaura el bypass del hotspot para ese IP.
   if (portal === true || portal === 'true')
     encolar(apikey, { accion: 'hotspot-desbloquear', ip, nombre });
-  console.log(`[${apikey.substring(0,12)}] DESBLOQUEAR: ${nombre}`);
+  console.log(`[${String(apikey).substring(0,12)}] DESBLOQUEAR: ${nombre}`);
   res.json({ ok: true });
 });
 
@@ -424,75 +242,49 @@ app.post('/limitar', async (req, res) => {
   const { apikey, ip, nombre, subida, bajada, burstBajada, burstSubida, umbralBajada, umbralSubida, tiempo, ordenVelocidad } = req.body;
   const valida = await validarApikey(apikey);
   if (!valida) return res.status(401).json({ error: 'No autorizado' });
-  if (!ip || !nombre || !subida || !bajada) return res.status(400).json({ error: 'Faltan datos' });
-  if (colas[apikey]) colas[apikey] = colas[apikey].filter(c => !(c.accion === 'limitarMegas' && c.nombre === nombre));
+  if (!nombre || !subida || !bajada) return res.status(400).json({ error: 'Faltan datos' });
+  // Sin IP válida la Simple Queue no se puede armar (target=IP/32). Antes se
+  // encolaba igual, `construirComandos` devolvía '' y los megas NUNCA se
+  // aplicaban sin que nadie se enterara.
+  if (!esIpValida(ip))
+    return res.status(400).json({
+      error: 'IP de antena inválida o vacía: revisá el campo IP antena del cliente',
+    });
+  // Una velocidad que RouterOS no entiende ("10 Megas") dejaba la cola en
+  // 1M/1M: el cambio de megas "no funcionaba" y nadie se enteraba.
+  if (!esVelocidadValida(subida) || !esVelocidadValida(bajada))
+    return res.status(400).json({
+      error: 'Velocidad inválida (formato RouterOS, ej: subida 5M / bajada 10M)',
+    });
+  // El mismo cliente sólo tiene UNA cola: reemplazamos la pendiente.
+  descartarPendiente(apikey, (c) => c.accion === 'limitarMegas' && c.nombre === nombre);
   encolar(apikey, { accion: 'limitarMegas', ip, nombre, subida, bajada, burstBajada, burstSubida, umbralBajada, umbralSubida, tiempo, ordenVelocidad });
-  console.log(`[${String(apikey).substring(0,12)}] LIMITAR: ${nombre}`);
+  console.log(`[${String(apikey).substring(0,12)}] LIMITAR: ${nombre} ${subida}/${bajada} → ${_rosIp(ip)}`);
   res.json({ ok: true });
 });
 
 // POST /encolar — encolado genérico (lo usa VpsService.encolar de la app).
 // Sólo se aceptan las acciones conocidas y se copian únicamente los campos
 // permitidos: nada de comandos RouterOS arbitrarios.
-const ACCIONES_ENCOLABLES = new Set([
-  'bloquear',
-  'desbloquear',
-  'hotspot-bloquear',
-  'hotspot-desbloquear',
-  'hotspot-blindar-admin',
-  'marcarLease',
-  'limitarMegas',
-  'pppoeCrear',
-  'pppoeEliminar',
-]);
-const CAMPOS_ENCOLABLES = [
-  'ip',
-  'mac',
-  'nombre',
-  'subida',
-  'bajada',
-  'burstBajada',
-  'burstSubida',
-  'umbralBajada',
-  'umbralSubida',
-  'tiempo',
-  'usuario',
-  'clave',
-  'perfil',
-  // 'subida-bajada' = la app nueva manda los valores con el orden real.
-  // Sin este campo se asume el orden de la app vieja (invertido).
-  'ordenVelocidad',
-];
+// La validación (lista blanca + IP obligatoria) vive en ./cola.js → testeada.
 
 app.post('/encolar', async (req, res) => {
   const body = req.body || {};
   const { apikey } = body;
   const valida = await validarApikey(apikey);
   if (!valida) return res.status(401).json({ error: 'No autorizado' });
-  const accion = String(body.accion || '').trim();
-  if (!ACCIONES_ENCOLABLES.has(accion))
-    return res.status(400).json({ error: `Acción no permitida: "${accion}"` });
 
-  const cmd = { accion };
-  for (const k of CAMPOS_ENCOLABLES) {
-    if (body[k] !== undefined && body[k] !== null) cmd[k] = body[k];
-  }
-  if (accion === 'limitarMegas') {
-    if (!cmd.ip || !cmd.nombre || !cmd.subida || !cmd.bajada)
-      return res.status(400).json({ error: 'Faltan datos' });
-    // El mismo cliente sólo tiene UNA cola: reemplazamos la pendiente.
-    if (colas[apikey])
-      colas[apikey] = colas[apikey].filter(
-        (c) => !(c.accion === 'limitarMegas' && c.nombre === cmd.nombre)
-      );
-  }
-  if (accion === 'pppoeCrear' && (!cmd.usuario || !cmd.clave || !cmd.subida || !cmd.bajada))
-    return res.status(400).json({ error: 'Faltan datos' });
-  if (accion === 'pppoeEliminar' && !cmd.usuario)
-    return res.status(400).json({ error: 'Falta: usuario' });
+  const { cmd, error } = prepararComando(body);
+  if (error) return res.status(400).json({ error });
+
+  // El mismo cliente sólo tiene UNA cola: reemplazamos la pendiente.
+  if (cmd.accion === 'limitarMegas')
+    descartarPendiente(apikey, (c) => c.accion === 'limitarMegas' && c.nombre === cmd.nombre);
+  if (cmd.accion === 'pppoeCrear')
+    descartarPendiente(apikey, (c) => c.accion === 'pppoeCrear' && c.usuario === cmd.usuario);
 
   encolar(apikey, cmd);
-  console.log(`[${String(apikey).substring(0,12)}] ENCOLAR: ${accion} ${cmd.nombre || cmd.usuario || cmd.ip || ''}`);
+  console.log(`[${String(apikey).substring(0,12)}] ENCOLAR: ${cmd.accion} ${cmd.nombre || cmd.usuario || cmd.ip || ''}`);
   res.json({ ok: true });
 });
 
@@ -503,10 +295,9 @@ app.post('/pppoe-crear', async (req, res) => {
   if (!usuario || !clave || !nombre || !subida || !bajada)
     return res.status(400).json({ error: 'Faltan datos' });
   const perfilNombre = (perfil && perfil.trim()) ? perfil.trim() : `starkgo_${usuario}`;
-  if (colas[apikey])
-    colas[apikey] = colas[apikey].filter(c => !(c.accion === 'pppoeCrear' && c.usuario === usuario));
+  descartarPendiente(apikey, (c) => c.accion === 'pppoeCrear' && c.usuario === usuario);
   encolar(apikey, { accion: 'pppoeCrear', usuario, clave, nombre, subida, bajada, perfil: perfilNombre });
-  console.log(`[${apikey.substring(0,12)}] PPPOE-CREAR: ${usuario}`);
+  console.log(`[${String(apikey).substring(0,12)}] PPPOE-CREAR: ${usuario}`);
   res.json({ ok: true, perfil: perfilNombre });
 });
 
@@ -521,23 +312,37 @@ app.post('/pppoe-eliminar', async (req, res) => {
 });
 
 app.get('/', (req, res) => {
-  const resumen = {};
-  for (const k of Object.keys(colas)) resumen[k.substring(0,12)] = colas[k].length;
-  const vuelo = {};
-  for (const k of Object.keys(enVuelo)) vuelo[k.substring(0,12)] = enVuelo[k].cmds.length;
+  const { pendientes: resumen, vuelo } = resumenColas();
   res.json({
-    status: 'StarkGo API v2.7',
+    status: 'StarkGo API v2.8',
     // Marcador de despliegue: si acá NO aparecen los endpoints de WireGuard,
     // el VPS sigue con la versión vieja de index.js (falta subirla/reiniciar).
     endpoints_wireguard: [
       '/wg/info',
+      '/wg/diag',
       '/wg/register',
       '/wg/register-mikrotik',
       '/wg/peers/:publicKey',
       '/wg/init',
     ],
     // Cola con entrega confirmada (Simple Queues / bindings / PPPoE).
-    endpoints_cola: ['/cola', '/cola/ack', '/cola/estado', '/encolar'],
+    endpoints_cola: ['/cola', '/cola/ack', '/cola/estado', '/cola/diag', '/encolar'],
+    // Marcador de despliegue de PAGOS: si acá no aparece `/paypal/verificar`,
+    // el VPS sigue con un index.js viejo y la auto-reparación de los pagos
+    // de PayPal (órdenes guardadas + re-verificación) todavía no está activa.
+    endpoints_pagos: [
+      '/rapid/verificar',
+      '/mp/verificar',
+      '/epayco/verificar',
+      '/paypal/crear-orden',
+      '/paypal/capturar',
+      '/paypal/verificar',
+    ],
+    // Marcador de despliegue de ADMIN: si acá no aparece
+    // `/admin/eliminar-operador`, el VPS sigue con un index.js viejo
+    // (falta subirlo y reiniciar) y el botón "Eliminar" de la lista de
+    // operadores va a fallar con 404.
+    endpoints_admin: ['/admin/eliminar-operador'],
     colas_activas: resumen,
     colas_en_vuelo: vuelo,
     cola_ttl_segundos: Math.round(COLA_TTL_MS / 1000),
@@ -1846,9 +1651,30 @@ async function epaycoVerificarPagos(uidFiltro, planFiltro) {
     }
     if (estado !== 'PAGADO') continue;
 
+    // La orden figura activada por nosotros, pero ESO NO PRUEBA que la
+    // membresía esté en el perfil: si `user/{uid}` se pisó después (o la
+    // activación quedó a medias), el botón "Verificar estado" nunca lo
+    // reparaba porque acá se cortaba el proceso. Ahora se mira el perfil
+    // (una lectura por orden marcada) y sólo se da por aplicada si tiene
+    // rastro de renovación del momento del cobro (`activacionYaAplicada`,
+    // con sus 5 min de holgura); si no, cae al camino normal y se repara.
     if (o.activado === true) {
-      yaActivos.push({ factura, planId, refPayco: refPayco || null });
-      continue;
+      const refMarca = fechaAMs(o.activadoEn) || fechaAMs(o.creadoEn);
+      let aplicada = true; // sin poder leer el perfil no se arriesga
+      try {
+        const perfil = (await db.collection('user').doc(String(uidFiltro)).get()).data() || {};
+        // Sin fecha de referencia no hay con qué comparar: se respeta la marca.
+        aplicada = refMarca <= 0 || activacionYaAplicada(perfil, refMarca);
+      } catch (e) {
+        console.warn(`[EPAYCO] No pude leer el perfil de ${uidFiltro}:`, e.message);
+      }
+      if (aplicada) {
+        yaActivos.push({ factura, planId, refPayco: refPayco || null });
+        continue;
+      }
+      console.log(
+        `[EPAYCO] ⚠️ Orden ${factura} figura ACTIVADA pero uid=${uidFiltro} no tiene rastro de ese cobro → se repara`
+      );
     }
     const fecha = await activarMembresia(
       uidFiltro,
@@ -2512,12 +2338,16 @@ app.get('/epayco/reparar', async (req, res) => {
           error: `La orden no tiene datos usables (planId=${planId || '-'}, uid=${uidOrden || '-'})`,
         });
       }
+      // Esta es una reparación MANUAL de soporte (va con la apikey admin), así
+      // que se pasa `forzar`: si el cobro ya figura aplicado pero el cliente
+      // reclama que no tiene acceso, se vuelve a activar a propósito.
       const fecha = await activarMembresia(
         uidOrden,
         planId,
         'ePayco',
         refPayco ? `pago_${refPayco}` : `epayco_${factura}`,
-        'epayco_ordenes'
+        'epayco_ordenes',
+        { forzar: true }
       );
       await db
         .collection('epayco_ordenes')
@@ -3064,23 +2894,43 @@ app.post('/rapid/verificar', verificarTokenUsuario, async (req, res) => {
       console.warn('[MP] Verificar (desde /rapid/verificar):', e.message);
     }
 
+    // PayPal (igual: primero ese plan, después cualquiera). Importante para
+    // los pagos con Google/PayPal que quedaron en "pendiente": la app entra
+    // por aquí y la membresía se activa aunque el webhook no haya llegado.
+    let paypal = { activados: [], yaActivos: [] };
+    try {
+      paypal = await paypalVerificarPagos(uid, planId);
+      if (!paypal.activados.length && !paypal.yaActivos.length && planId) {
+        paypal = await paypalVerificarPagos(uid, '');
+      }
+    } catch (e) {
+      console.warn('[PP] Verificar (desde /rapid/verificar):', e.message);
+    }
+
     const planes = [
       ...activados.map((a) => a.planId),
       ...epayco.activados.map((a) => a.planId),
       ...epayco.yaActivos.map((a) => a.planId),
       ...mp.activados.map((a) => a.planId),
       ...mp.yaActivos.map((a) => a.planId),
+      ...paypal.activados.map((a) => a.planId),
+      ...paypal.yaActivos.map((a) => a.planId),
     ];
     const pagado = planes.length > 0;
     console.log(
       `[VERIFICAR] uid=${uid} plan=${planId || 'cualquiera'} → rapid=${activados.length} ` +
         `epayco=${epayco.activados.length} (ya ${epayco.yaActivos.length}) ` +
-        `mp=${mp.activados.length} (ya ${mp.yaActivos.length}) pagado=${pagado}`
+        `mp=${mp.activados.length} (ya ${mp.yaActivos.length}) ` +
+        `paypal=${paypal.activados.length} (ya ${paypal.yaActivos.length}) pagado=${pagado}`
     );
     res.json({
       ok: true,
       pagado,
-      activados: activados.length + epayco.activados.length + mp.activados.length,
+      activados:
+        activados.length +
+        epayco.activados.length +
+        mp.activados.length +
+        paypal.activados.length,
       planes,
       rapid: { activados: activados.length },
       epayco: {
@@ -3092,6 +2942,11 @@ app.post('/rapid/verificar', verificarTokenUsuario, async (req, res) => {
         activados: mp.activados.length,
         yaActivos: mp.yaActivos.length,
         pagos: [...mp.activados, ...mp.yaActivos],
+      },
+      paypal: {
+        activados: paypal.activados.length,
+        yaActivos: paypal.yaActivos.length,
+        ordenes: [...paypal.activados, ...paypal.yaActivos],
       },
     });
   } catch (e) {
@@ -3336,37 +3191,119 @@ async function paypalAccessToken() {
   return paypalTokenCache.valor;
 }
 
+// ── Lee una captura directo de la API de PayPal ───────────────────
+// Devuelve el objeto de la captura, o `null` si PayPal contesta 404 (esa
+// captura no existe o no es de esta cuenta). Si la API no responde (red o
+// credenciales) lanza excepción: eso lo decide quien llama — quien no puede
+// verificar tiene que elegir entre confiar en el dato que le mandaron o
+// rechazarlo (ver `/paypal/webhook`).
+async function paypalLeerCaptura(idCaptura) {
+  if (!idCaptura) return null;
+  const token = await paypalAccessToken();
+  const r = await fetch(
+    `${PAYPAL_API}/v2/payments/captures/${encodeURIComponent(idCaptura)}`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (r.status === 404) return null;
+  if (!r.ok) {
+    throw new Error(`PayPal capture ${idCaptura} ${r.status}: ${await r.text()}`);
+  }
+  return r.json();
+}
+
 // ── Activa/renueva la membresía del usuario (misma lógica que MP) ──
 // `ordenId` (opcional) evita activar dos veces la misma compra: PayPal/Rapid
 // pueden llamar tanto al retorno como al webhook de la misma orden.
-async function activarMembresia(uid, planId, fuente, ordenId, coleccionOrdenes) {
+// `opciones.forzar` (opcional): sólo para reparaciones MANUALES de soporte
+// (p. ej. `/epayco/reparar`, que va con la apikey admin): vuelve a activar
+// aunque ese cobro ya figure aplicado.
+async function activarMembresia(uid, planId, fuente, ordenId, coleccionOrdenes, opciones) {
   const plan = PLANES_MP[planId];
   if (!uid || !plan) return null;
-
-  if (ordenId) {
-    const refOrden = db.collection(coleccionOrdenes || 'paypal_ordenes').doc(ordenId);
-    const ya = await refOrden.get();
-    if (ya.exists && ya.data().activado) {
-      console.log(`[${fuente}] Orden ${ordenId} ya activada, se omite`);
-      return null;
-    }
-    await refOrden.set(
-      { uid, planId, fuente, activado: true, fecha: admin.firestore.Timestamp.now() },
-      { merge: true }
-    );
-  }
+  const forzar = !!(opciones && opciones.forzar);
 
   const userRef = db.collection('user').doc(uid);
+  let refOrden = null;
+  let yaMarcada = false;
+
+  if (ordenId) {
+    refOrden = db.collection(coleccionOrdenes || 'paypal_ordenes').doc(ordenId);
+    const ya = await refOrden.get();
+    yaMarcada = !!(ya.exists && ya.data().activado);
+
+    // ⚠️ ANTES acá había un `return null` apenas la orden figuraba activada.
+    //    Si la escritura del usuario había fallado (o el documento del
+    //    usuario no existía todavía, típico en cuentas creadas con Google),
+    //    la orden quedaba marcada como activada y la membresía NUNCA se
+    //    activaba: el cliente pagaba y no obtenía acceso.
+    //    Ahora, si la orden ya estaba marcada, se VERIFICA de verdad al
+    //    usuario y, si no tiene membresía vigente Y ese cobro no dejó rastro
+    //    de haberse aplicado antes, se activa igual (auto-reparación del pago
+    //    perdido). El rastro se mira con `activacionYaAplicada`: sin eso, un
+    //    webhook/confirmación repetido (o un usuario suspendido) activaría
+    //    gratis la misma compra.
+    if (yaMarcada) {
+      const snap = await userRef.get();
+      const d = snap.data() || {};
+      const vence = d.fechaVencimiento && d.fechaVencimiento.toDate
+        ? d.fechaVencimiento.toDate()
+        : null;
+      if (d.activo === true && vence && vence > new Date()) {
+        console.log(`[${fuente}] Orden ${ordenId} ya activada y la membresía de ${uid} sigue vigente, se omite`);
+        return null;
+      }
+      // ⚠️ "No tiene membresía vigente" NO alcanza para reparar: si ese cobro
+      //    YA se aplicó en su momento (la membresía venció después, o el
+      //    usuario quedó suspendido con `activo:false`), reprocesar la misma
+      //    marca le regalaría meses. Los webhooks/confirmaciones de los
+      //    pasarelas son POST que cualquiera puede repetir.
+      const refMarca = fechaAMs((ya.data() || {}).fecha) || fechaAMs((ya.data() || {}).creadoEn);
+      if (!forzar && activacionYaAplicada(d, refMarca)) {
+        console.log(
+          `[${fuente}] Orden ${ordenId}: ese cobro YA se aplicó a ${uid} (membresía vencida o suspendida) → no se repara`
+        );
+        return null;
+      }
+      console.log(`[${fuente}] ⚠️ Orden ${ordenId} figuraba activada pero uid=${uid} NO tiene membresía vigente → se repara`);
+    }
+
+    // La marca se escribe ANTES de activar para que dos llamadas
+    // simultáneas (retorno + webhook) no dupliquen los meses. Si la
+    // activación falla, el reintento entra por la rama de auto-reparación.
+    const marca = {
+      uid,
+      planId,
+      fuente,
+      activado: true,
+      fecha: admin.firestore.Timestamp.now(),
+    };
+    // `creadoEn` se escribe SÓLO la primera vez: en las órdenes de compra ya
+    // viene con la fecha de creación y `paypalVerificarPagos` la usa para
+    // ordenar los documentos y como referencia del momento del cobro. Sin este
+    // campo, esos documentos quedaban fuera de cualquier consulta ordenada por
+    // `creadoEn` (Firestore descarta los documentos que no tienen el campo).
+    if (!ya.exists || !(ya.data() || {}).creadoEn) marca.creadoEn = marca.fecha;
+    await refOrden.set(marca, { merge: true });
+  }
+
   const userDoc = await userRef.get();
   const tsActual = userDoc.data()?.fechaVencimiento?.toDate();
   const base = (tsActual && tsActual > new Date()) ? tsActual : new Date();
   const nuevaFecha = new Date(base);
   nuevaFecha.setMonth(nuevaFecha.getMonth() + plan.meses);
 
-  await userRef.update({
+  // `set(..., {merge:true})` en vez de `update(...)`: si el documento del
+  // usuario todavía no existe (cuenta nueva creada con Google, donde el
+  // registro con correo nunca pasó por la pantalla de Registro), `update()`
+  // lanzaba "No document to update" y la activación se perdía.
+  // Sólo se escriben campos de PAGO: nunca se pisa nombre/rol/admin/email.
+  await userRef.set({
+    uid,
     fechaVencimiento: admin.firestore.Timestamp.fromDate(nuevaFecha),
     planMembresia: planId,
+    mesesMembresia: plan.meses,
     activo: true,
+    ultimaRenovacion: admin.firestore.Timestamp.now(),
     plan: {
       tipo: plan.tipo,
       nombre: plan.titulo,
@@ -3374,7 +3311,7 @@ async function activarMembresia(uid, planId, fuente, ordenId, coleccionOrdenes) 
       precio: plan.precio,
       actualizado: admin.firestore.Timestamp.now(),
     },
-  });
+  }, { merge: true });
   console.log(`[${fuente}] ✅ uid=${uid} renovado hasta ${nuevaFecha.toISOString()} plan=${planId} tipo=${plan.tipo}`);
   return nuevaFecha;
 }
@@ -3473,15 +3410,49 @@ app.post('/paypal/diag', (req, res) => {
 });
 
 // ── POST /paypal/webhook — confirmación asíncrona de PayPal (respaldo) ──
+//
+//  ⚠️ Este endpoint NO trae firma verificada: cualquiera que conozca la URL
+//  puede mandar un POST con `resource.custom_id` inventado (y ese campo es el
+//  que decide A QUIÉN se le activa). Por eso antes de activar se le pregunta A
+//  PAYPAL por esa captura y se usa el `custom_id` que responde la API, no el
+//  del body:
+//    · sin `resource.id`            → se ignora;
+//    · PayPal dice 404 (no existe)  → se ignora;
+//    · estado distinto de COMPLETED → se ignora;
+//    · la API no respondió (red/credenciales) → se sigue con el body y se
+//      avisa en el log: es un webhook de RESPALDO y no vale la pena perder una
+//      activación legítima; el cobro real igual lo recupera
+//      `paypalVerificarPagos` ("Verificar estado").
 app.post('/paypal/webhook', async (req, res) => {
   try {
     const evento = req.body || {};
-    if (evento.event_type === 'PAYMENT.CAPTURE.COMPLETED') {
-      const recurso = evento.resource || {};
-      const custom = String(recurso.custom_id || '');
-      const [uid, planId] = custom.split('|');
-      await activarMembresia(uid, planId, 'PP-webhook', recurso.id);
+    if (evento.event_type !== 'PAYMENT.CAPTURE.COMPLETED') {
+      return res.sendStatus(200);
     }
+
+    const recurso = evento.resource || {};
+    const idCaptura = String(recurso.id || '').trim();
+
+    let cap = null;
+    let verificada = true;
+    try {
+      cap = await paypalLeerCaptura(idCaptura);
+    } catch (e) {
+      verificada = false;
+      console.warn(`[PP] Webhook: no pude verificar la captura ${idCaptura}: ${e.message}`);
+    }
+
+    const d = decidirWebhookCaptura(recurso, cap, verificada);
+    if (d.accion === 'ignorar') {
+      console.warn(`[PP] Webhook captura=${idCaptura || '(sin id)'} → se ignora (${d.motivo})`);
+      return res.sendStatus(200);
+    }
+
+    console.log(
+      `[PP] Webhook captura=${d.idCaptura} estado=${(cap && cap.status) || 'sin-verificar'} ` +
+        `custom=${d.custom} → activando ${d.uid}`
+    );
+    await activarMembresia(d.uid, d.planId, 'PP-webhook', d.idCaptura);
     res.sendStatus(200);
   } catch (e) {
     console.error('[PP] Error webhook:', e.message);
@@ -3698,6 +3669,22 @@ async function crearOrdenPaypal(ses, conCard) {
     throw new Error('Error al crear orden');
   }
   console.log(`[PP] Orden creada ${orden.id} (card=${!!conCard}) uid=${ses.uid} plan=${ses.planId}`);
+  // La orden queda guardada en Firestore: así `POST /paypal/verificar`
+  // puede preguntarle a PayPal por su estado cuando el cliente se queda en
+  // "pendiente/fallido" (3DS, cerró la ventana, sin red…), sin depender de
+  // que llegue el webhook.
+  try {
+    await db.collection('paypal_ordenes').doc(orden.id).set({
+      uid: ses.uid,
+      planId: ses.planId,
+      fuente: 'PP-js',
+      tipo: conCard ? 'card' : 'botones',
+      estado: 'CREADA',
+      creadoEn: admin.firestore.Timestamp.now(),
+    }, { merge: true });
+  } catch (e) {
+    console.warn('[PP] No pude guardar la orden en Firestore:', e.message);
+  }
   return orden.id;
 }
 
@@ -3754,6 +3741,321 @@ async function capturarOrdenPaypal(orderID, uidFallback, planIdFallback) {
   }
   return status;
 }
+
+// ════════════════════════════════════════════════════════════════
+//  VERIFICAR PAGOS DE PAYPAL (auto-reparación)
+//
+//  Recorre los documentos de `paypal_ordenes` asociados a ese uid y le
+//  pregunta a PayPal el estado REAL de cada cobro:
+//
+//   · Orden de compra (la crea `crearOrdenPaypal`):
+//       APPROVED  → se captura (aquí sí se cobra) y se activa la membresía.
+//       COMPLETED → ya se cobró: sólo se activa si la membresía NO la refleja.
+//       otro      → nada que hacer todavía.
+//
+//   · Marca de una activación anterior (`paypal_ordenes/<idCaptura>`, con
+//       `activado:true`, la escribe `activarMembresia`): si la membresía del
+//       usuario no se extendió (el documento `user/{uid}` no existía y
+//       `update()` fallaba con "No document to update" — el caso típico de las
+//       cuentas creadas con Google), se reintenta LA MISMA activación, que
+//       reutiliza su propia marca y por eso no suma meses dos veces.
+//
+//  Esto es lo que permite que un usuario que pagó obtenga su membresía sin
+//  tocar Firebase a mano.
+//
+//  IDEMPOTENCIA / ANTI-ABUSO: la referencia para saber si un cobro ya se
+//  aplicó son los rastros que deja `activarMembresia` en `user/{uid}`
+//  (`ultimaRenovacion` y `plan.actualizado`), comparados con el momento del
+//  cobro en PayPal (`captures[].create_time`) o con la fecha de la marca. Si la
+//  membresía se renovó alrededor de ese momento, no se vuelve a activar; sólo se
+//  repara cuando ese cobro NO dejó ningún rastro de renovación. Así un usuario
+//  con la membresía vencida no puede regalarse meses reusando una orden vieja, y
+//  el pago que quedó trabado sí se repara. La comparación lleva 5 min de holgura
+//  para no confundir "aplicada" con "perdida" por desfase de relojes.
+//
+//  Los documentos se leen por `uid` SIN `orderBy` y se ordenan en memoria
+//  (ver el comentario del query): con `orderBy('creadoEn')` Firestore descarta
+//  los documentos que no tienen ese campo, y las marcas de activación no lo
+//  tienen.
+// ════════════════════════════════════════════════════════════════
+
+/// `Timestamp | Date | number | string` → milisegundos (0 si no se puede).
+function fechaAMs(valor) {
+  if (!valor) return 0;
+  if (typeof valor.toMillis === 'function') return valor.toMillis();
+  if (typeof valor.toDate === 'function') return valor.toDate().getTime();
+  if (valor instanceof Date) return valor.getTime();
+  const n = Number(valor);
+  if (Number.isFinite(n) && n > 0) return n > 1e12 ? n : n * 1000;
+  const t = Date.parse(String(valor));
+  return Number.isNaN(t) ? 0 : t;
+}
+
+/// Fecha de un documento de `paypal_ordenes`: las órdenes de compra traen
+/// `creadoEn` y las marcas de activación, `fecha` (0 si no tienen ninguna).
+function fechaOrden(o) {
+  return fechaAMs(o.creadoEn) || fechaAMs(o.fecha);
+}
+
+// ── Idempotencia de activaciones (anti-abuso, multicanal) ──
+// Los relojes de las pasarelas y de Firebase no son el mismo, y la activación
+// ocurre unos segundos después del cobro: se compara con holgura para NO
+// confundir "aplicada" con "perdida". El sesgo es a propósito: si hay duda se
+// considera APLICADA (sólo se deja de reparar automáticamente; el cobro quedó
+// registrado y soporte puede activarlo con `{ forzar: true }`), nunca al revés,
+// porque equivocarse hacia "perdida" regala meses de membresía.
+const HOLGURA_ACTIVACION_MS = 5 * 60 * 1000;
+
+/// Rastro más reciente de una activación aplicada a `user/{uid}`:
+///  · `ultimaRenovacion` → lo escribe la versión nueva de `activarMembresia`.
+///  · `plan.actualizado` → lo escribía la versión vieja (y lo sigue
+///    escribiendo). Sin mirarlo, las activaciones YA aplicadas por la versión
+///    vieja parecerían "perdidas" (porque no tienen `ultimaRenovacion`) y se
+///    volverían a activar: reusar un cobro viejo regalaría meses.
+/// Cualquiera de los dos alcanza como prueba de "ya se aplicó" (0 = sin rastro).
+function rastroActivacion(perfil) {
+  const d = perfil || {};
+  return Math.max(
+    fechaAMs(d.ultimaRenovacion),
+    fechaAMs(d.plan && d.plan.actualizado)
+  );
+}
+
+/// ¿El cobro/activación de `fechaMs` ya se aplicó a este perfil?
+/// Con `fechaMs` inválido devuelve `false` (sin referencia no se puede saber y
+/// se prefiere intentar la reparación, que la orden ya está marcada como pagada).
+function activacionYaAplicada(perfil, fechaMs, forzar) {
+  if (forzar) return false;
+  if (!fechaMs || fechaMs <= 0) return false;
+  const rastro = rastroActivacion(perfil);
+  return rastro > 0 && rastro >= fechaMs - HOLGURA_ACTIVACION_MS;
+}
+
+/// Decide qué hacer con un webhook `PAYMENT.CAPTURE.COMPLETED` de PayPal.
+///
+/// `cap` es la captura leída de la API (o `null` si PayPal contestó 404) y
+/// `verificada` dice si se pudo consultar la API. El `custom_id` que manda el
+/// body NO es de fiar (el endpoint no está firmado): si se pudo consultar la
+/// API, manda el `custom_id` de la API.
+///
+/// Devuelve `{ accion: 'activar', uid, planId, idCaptura, custom }` o
+/// `{ accion: 'ignorar', motivo }`.
+function decidirWebhookCaptura(recurso, cap, verificada) {
+  const r = recurso || {};
+  const idCaptura = String(r.id || '').trim();
+  if (!idCaptura) return { accion: 'ignorar', motivo: 'sin resource.id' };
+  if (verificada && !cap) return { accion: 'ignorar', motivo: 'PayPal no reconoce esa captura' };
+  if (cap && cap.status && cap.status !== 'COMPLETED') {
+    return { accion: 'ignorar', motivo: `estado ${cap.status}` };
+  }
+  const custom = String((cap && cap.custom_id) || r.custom_id || '');
+  const [uid, planId] = custom.split('|');
+  if (!uid || !planId) {
+    return { accion: 'ignorar', motivo: `custom_id inválido (${custom || 'vacío'})` };
+  }
+  return { accion: 'activar', uid, planId, idCaptura, custom };
+}
+
+async function paypalVerificarPagos(uidFiltro, planFiltro) {
+  const activados = [];
+  const yaActivos = [];
+  if (!uidFiltro) return { activados, yaActivos };
+
+  // Se filtra por `uid` SIN `orderBy` (igual que en `/epayco/ordenes`): así no
+  // hace falta índice compuesto y, sobre todo, no se pierden documentos.
+  // ⚠️ En Firestore un `orderBy` sobre un campo AUSENTE DESCARTA el documento
+  // en silencio: las marcas que escribe `activarMembresia`
+  // (`paypal_ordenes/<idCaptura>`) no tienen `creadoEn`, así que con
+  // `orderBy('creadoEn')` eran invisibles y la reparación del pago trabado
+  // nunca corría. Ahora se ordena en memoria (más nuevos primero).
+  let snap;
+  try {
+    snap = await db.collection('paypal_ordenes')
+      .where('uid', '==', uidFiltro)
+      .limit(50)
+      .get();
+  } catch (e) {
+    console.warn(`[PP] No pude leer paypal_ordenes de ${uidFiltro}:`, e.message);
+    return { activados, yaActivos };
+  }
+
+  // Las órdenes de compra tienen `creadoEn`; las marcas de activación, `fecha`.
+  const docs = snap.docs
+    .slice()
+    .sort((a, b) => fechaOrden(b.data() || {}) - fechaOrden(a.data() || {}));
+
+  // Tope de consultas a la API de PayPal por verificación: la app corta a los
+  // 25 s y cada orden pendiente cuesta una llamada.
+  const MAX_REVISIONES_PAYPAL = 6;
+  let revisiones = 0;
+
+  // Perfil del usuario: se lee UNA sola vez y sirve para saber si la
+  // membresía actual ya salió de una activación de este cobro.
+  let perfil = null;
+  async function leerPerfil() {
+    if (perfil) return perfil;
+    try {
+      perfil = (await db.collection('user').doc(uidFiltro).get()).data() || {};
+    } catch (e) {
+      perfil = {};
+    }
+    return perfil;
+  }
+
+  /// ¿La membresía del usuario se extendió ALREDEDOR de `desdeMs`?
+  /// Delega en `activacionYaAplicada` (definida arriba, junto a `fechaAMs`): ahí
+  /// están los rastros que se miran (`ultimaRenovacion` + `plan.actualizado`) y
+  /// la holgura entre relojes. El sesgo es a propósito: si hay duda se considera
+  /// APLICADA (sólo se deja de reparar automáticamente), nunca al revés, porque
+  /// equivocarse hacia "perdida" regala meses de membresía.
+  async function yaAplicada(desdeMs) {
+    if (!desdeMs || desdeMs <= 0) return false; // sin referencia no se sabe
+    return activacionYaAplicada(await leerPerfil(), desdeMs);
+  }
+
+  /// Marca la orden como cobrada para que no se vuelva a revisar.
+  async function marcarPagada(id, dato) {
+    await db.collection('paypal_ordenes').doc(id).set(
+      {
+        estado: 'PAGADO',
+        pagadoEn: admin.firestore.Timestamp.now(),
+        ...(dato || {}),
+      },
+      { merge: true }
+    );
+  }
+
+  for (const doc of docs) {
+    const o = doc.data() || {};
+    if (planFiltro && o.planId !== planFiltro) continue;
+
+    // ── A) Marca de una activación ANTERIOR (`paypal_ordenes/<idCaptura>`) ──
+    //    No es una orden de compra: es el registro que deja `activarMembresia`
+    //    antes de extender la membresía (uid, planId, activado, fecha). Si la
+    //    membresía NO quedó extendida (el documento `user/{uid}` no existía y
+    //    `update()` fallaba con "No document to update" — el caso de las
+    //    cuentas de Google), se reintenta LA MISMA activación: usa la misma
+    //    marca, así que no suma meses dos veces.
+    if (o.activado === true) {
+      if (await yaAplicada(fechaAMs(o.fecha))) {
+        yaActivos.push({ orden: doc.id, planId: o.planId });
+        continue;
+      }
+      console.log(
+        `[PP] ⚠️ Activación ${doc.id} (uid=${o.uid}) quedó sin aplicar → se repara`
+      );
+      const fecha = await activarMembresia(
+        o.uid || uidFiltro,
+        o.planId,
+        'PP-reparacion',
+        doc.id,
+        'paypal_ordenes'
+      );
+      if (fecha) {
+        activados.push({ orden: doc.id, planId: o.planId });
+        await marcarPagada(doc.id, {
+          reparadaEn: admin.firestore.Timestamp.now(),
+        });
+      } else {
+        // `activarMembresia` devuelve null cuando el plan no es válido o la
+        // membresía ya estaba vigente: el cobro igual figura pagado.
+        yaActivos.push({ orden: doc.id, planId: o.planId });
+      }
+      continue;
+    }
+
+    if (o.estado === 'PAGADO' || o.estado === 'COMPLETED') {
+      yaActivos.push({ orden: doc.id, planId: o.planId });
+      continue;
+    }
+
+    // ── B) Orden de compra guardada (la crea `crearOrdenPaypal`) ──
+    if (revisiones >= MAX_REVISIONES_PAYPAL) continue;
+    revisiones++;
+    try {
+      const token = await paypalAccessToken();
+      const r = await fetch(`${PAYPAL_API}/v2/checkout/orders/${doc.id}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const j = await r.json();
+      const status = j.status;
+      if (status !== 'COMPLETED' && status !== 'APPROVED') {
+        console.log(`[PP] Verificar orden=${doc.id} uid=${o.uid} → ${status}`);
+        continue;
+      }
+
+      const pu = (j.purchase_units || [])[0] || {};
+      const cap = ((pu.payments && pu.payments.captures) || [])[0] || {};
+      const idCaptura = cap.id || '';
+
+      // COMPLETED = el cobro YA se hizo (volver a capturar daría error).
+      // Antes de reintentar la activación se comprueba que la membresía no se
+      // haya extendido ya por esta compra: la referencia es el momento REAL
+      // del cobro en PayPal (`create_time`), no la fecha de creación.
+      if (status === 'COMPLETED') {
+        const cobrada = fechaAMs(cap.create_time) || fechaAMs(o.creadoEn);
+        if (await yaAplicada(cobrada)) {
+          console.log(
+            `[PP] Orden ${doc.id} ya aplicada a la membresía de ${uidFiltro} → nada que reparar`
+          );
+          yaActivos.push({ orden: doc.id, planId: o.planId });
+          await marcarPagada(doc.id, { idCaptura: idCaptura || null });
+          continue;
+        }
+        console.log(
+          `[PP] ⚠️ Orden ${doc.id} COBRADA pero la membresía de ${uidFiltro} ` +
+            `no la refleja → se repara (fuente=${o.fuente || 'PP'})`
+        );
+      }
+
+      // APPROVED se captura de verdad; COMPLETED ya se capturó (PayPal
+      // responde con error y `capturarOrdenPaypal` lee el estado real y
+      // activa igual, usando el id de captura como marca de idempotencia).
+      const res = await capturarOrdenPaypal(doc.id, o.uid, o.planId);
+      if (res === 'COMPLETED') {
+        activados.push({ orden: doc.id, planId: o.planId });
+        await marcarPagada(doc.id, { idCaptura: idCaptura || null });
+      }
+    } catch (e) {
+      console.warn(`[PP] Verificar orden=${doc.id}:`, e.message);
+    }
+  }
+  return { activados, yaActivos };
+}
+
+// ── POST /paypal/verificar — igual que /mp/verificar pero para PayPal ──
+// La app la llama cuando el WebView vuelve a "pago fallido/pendiente" y
+// desde el botón "Ya pagué".
+app.post('/paypal/verificar', verificarTokenUsuario, async (req, res) => {
+  const { uid } = req.user;
+  const planId = (req.body && req.body.planId) || '';
+  try {
+    let r = await paypalVerificarPagos(uid, planId);
+    // Si no había nada de ESE plan, buscamos cualquier pago del usuario.
+    if (!r.activados.length && !r.yaActivos.length && planId) {
+      r = await paypalVerificarPagos(uid, '');
+    }
+    const pagado = r.activados.length + r.yaActivos.length > 0;
+    console.log(
+      `[PP][VERIFICAR] uid=${uid} plan=${planId || 'cualquiera'} → ` +
+        `activados=${r.activados.length} ya=${r.yaActivos.length} pagado=${pagado}`
+    );
+    res.json({
+      ok: true,
+      pagado,
+      activados: r.activados.length,
+      planes: [...r.activados, ...r.yaActivos].map((a) => a.planId).filter(Boolean),
+      paypal: {
+        activados: r.activados.length,
+        yaActivos: r.yaActivos.length,
+        ordenes: [...r.activados, ...r.yaActivos],
+      },
+    });
+  } catch (e) {
+    console.error('[PP] Error verificar:', e.message);
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
 
 // ── POST /paypal/capturar — captura la orden (Card Fields / botones) ──
 app.post('/paypal/capturar', async (req, res) => {
@@ -3941,8 +4243,9 @@ async function ejecutarTrackingConsumo() {
     const cfg  = configDoc.data();
     const uid  = configDoc.id;
 
-    // Campos exactos que usa tu Firestore
-    const host    = (cfg.mikrotikIp   || '').trim();
+    // Campos exactos que usa tu Firestore. OJO: el VPS habla con el router por
+    // el TÚNEL (mikrotikTunelIp); la IP local no le sirve de nada.
+    const host    = ipMikrotikParaVps(cfg);
     const usuario = (cfg.mikrotikUser || '').trim();
     const clave   = (cfg.mikrotikPass || '').trim();
 
@@ -4429,24 +4732,245 @@ app.get('/consumo/corregir-ciclo', async (req, res) => {
 
 console.log('[CORREGIR] Endpoint de corrección cargado — GET /consumo/corregir-ciclo?uid=XXX&apikey=starkgo_admin_2025&confirmar=si');
 
-app.listen(3000, () => console.log('StarkGo API puerto 3000 v2.5 - lista'));
+// ════════════════════════════════════════════════════════════════
+//  ADMIN — Eliminar un operador por COMPLETO (cuenta + sus datos)
+//
+//  POST /admin/eliminar-operador
+//    body: { uid: "<uid del operador>", confirmar: true }
+//    header: Authorization: Bearer <idToken del DUEÑO de la app>
+//
+//  Sólo puede llamarlo el dueño (el documento `user/{su-uid}` con
+//  `admin === true`) y nunca sobre su propia cuenta. Borra, en este
+//  orden:
+//    1. Todos los datos del operador en Firestore: por el campo
+//       `propietarioUid`, por el campo `uid` y por id de documento
+//       (config_mikrotik, vpn_config, velocidades, ... + subcolecciones).
+//    2. El portal del VPS que subió con su apikey (`portal_vps/<apikey>`).
+//    3. Su perfil `user/{uid}` (con subcolecciones, ej. `bienvenida`).
+//    4. Su cuenta de Firebase Authentication (admin.auth().deleteUser).
+//
+//  Es IDEMPOTENTE: si algo falla se puede volver a llamar. Si la cuenta
+//  de Authentication ya no existe, no es error. Cuando termina devuelve
+//  un resumen de cuántos documentos borró de cada colección.
+// ════════════════════════════════════════════════════════════════
+
+// Colecciones cuyo ID DE DOCUMENTO es el uid del operador.
+const COL_DOC_ID_ES_UID = [
+  'config_mikrotik',
+  'configuracion_local',
+  'vpn_config',
+  'config_empresa',
+  'velocidades',
+  'hotspot_design',
+  'hotspot_snapshots',
+  'usuarios',
+  'dispositivos',
+];
+
+// Colecciones con el campo `propietarioUid` = uid del operador.
+const COL_CON_PROPIETARIO = [
+  'clientes',
+  'planes',
+  'equipos',
+  'starlinks',
+  'starlink_clientes_pago',
+  'finanzas',
+  'reportepago',
+  'pppoe_clientes',
+  'sectoriales',
+  'fichas_vauches',
+  'planes_precio',
+  'consumo_mensual',
+  'consumo_diario',
+  'consumo_snapshots',
+  'wg_peers',
+];
+
+// Colecciones con el campo `uid` = uid del operador (integraciones).
+const COL_CON_UID = ['whatsapp_instances'];
+
+// Borra TODOS los documentos que cumplen `campo == valor`, en lotes de
+// 400 (límite de Firestore por batch). Devuelve cuántos borró.
+async function borrarPorCampo(coleccion, campo, valor) {
+  let total = 0;
+  for (;;) {
+    const snap = await db
+      .collection(coleccion)
+      .where(campo, '==', valor)
+      .limit(400)
+      .get();
+    if (snap.empty) break;
+    const batch = db.batch();
+    snap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+    total += snap.docs.length;
+    if (snap.docs.length < 400) break;
+  }
+  return total;
+}
+
+app.post('/admin/eliminar-operador', verificarTokenUsuario, async (req, res) => {
+  const body = req.body || {};
+  const uid = String(body.uid || req.query.uid || '').trim();
+  const solicitante = (req.user || {}).uid;
+
+  if (!uid) return res.status(400).json({ error: 'Falta: uid' });
+  // Guarda contra un dedazo en el uid: hay que confirmar explícitamente.
+  if (body.confirmar !== true) {
+    return res.status(400).json({ error: 'Falta confirmar: true' });
+  }
+  if (!solicitante) return res.status(401).json({ error: 'No autorizado' });
+  if (solicitante === uid) {
+    return res.status(400).json({ error: 'No podés eliminar tu propia cuenta' });
+  }
+
+  const resumen = {};
+  const errores = [];
+
+  try {
+    // ── 1. Sólo el DUEÑO de la app puede eliminar operadores ──
+    const yo = await db.collection('user').doc(solicitante).get();
+    if (!yo.exists || (yo.data() || {}).admin !== true) {
+      return res.status(403).json({ error: 'Sólo el administrador puede eliminar operadores' });
+    }
+
+    const opRef = db.collection('user').doc(uid);
+    const opSnap = await opRef.get();
+    if (!opSnap.exists) {
+      // Sin perfil: puede ser un reintento. Igual se limpia lo que quede y
+      // se borra la cuenta de Authentication si todavía existe.
+      console.log(`[ADMIN-DEL] ${uid} sin perfil en user/ — se limpia igual`);
+    }
+
+    // La apikey del VPS se lee ANTES de borrar `config_mikrotik`, porque
+    // el documento del portal se llama justamente así.
+    let vpsApiKey = '';
+    try {
+      const cfg = await db.collection('config_mikrotik').doc(uid).get();
+      if (cfg.exists) vpsApiKey = String((cfg.data() || {}).vpsApiKey || '').trim();
+    } catch (e) {
+      console.error(`[ADMIN-DEL] config_mikrotik/${uid}:`, e.message);
+    }
+
+    // ── 2. Datos del operador (Firestore) ──
+    // Se borra TODO lo que se pueda: un error en una colección NO frena el
+    // resto, se anota y se sigue (así un documento raro no deja al
+    // operador vivo en la app).
+    for (const col of COL_CON_PROPIETARIO) {
+      try {
+        const n = await borrarPorCampo(col, 'propietarioUid', uid);
+        if (n > 0) resumen[col] = n;
+      } catch (e) {
+        errores.push(`${col}: ${e.message}`);
+        console.error(`[ADMIN-DEL] ${col}:`, e.message);
+      }
+    }
+
+    for (const col of COL_CON_UID) {
+      try {
+        const n = await borrarPorCampo(col, 'uid', uid);
+        if (n > 0) resumen[col] = n;
+      } catch (e) {
+        errores.push(`${col}: ${e.message}`);
+        console.error(`[ADMIN-DEL] ${col}:`, e.message);
+      }
+    }
+
+    for (const col of COL_DOC_ID_ES_UID) {
+      try {
+        const ref = db.collection(col).doc(uid);
+        const snap = await ref.get();
+        if (!snap.exists) continue;
+        // recursiveDelete también limpia subcolecciones (ej. dispositivos/equipos).
+        await db.recursiveDelete(ref);
+        resumen[col] = (resumen[col] || 0) + 1;
+      } catch (e) {
+        errores.push(`${col}: ${e.message}`);
+        console.error(`[ADMIN-DEL] ${col}/${uid}:`, e.message);
+      }
+    }
+
+    // Portal que el operador subió al VPS con su apikey.
+    if (vpsApiKey) {
+      try {
+        await db.collection('portal_vps').doc(vpsApiKey).delete();
+        resumen.portal_vps = 1;
+      } catch (e) {
+        errores.push(`portal_vps: ${e.message}`);
+        console.error(`[ADMIN-DEL] portal_vps/${vpsApiKey}:`, e.message);
+      }
+    }
+
+    // ── 3. Perfil `user/{uid}` (con subcolecciones, ej. `bienvenida`) ──
+    // Este SÍ es obligatorio: sin borrar el perfil, el operador seguiría
+    // apareciendo en la lista de operadores.
+    if (opSnap.exists) {
+      await db.recursiveDelete(opRef);
+      resumen.user = 1;
+    }
+
+    // ── 4. Cuenta de Firebase Authentication ──
+    let authBorrado = true;
+    let authError = '';
+    try {
+      await admin.auth().deleteUser(uid);
+    } catch (e) {
+      if (e.code === 'auth/user-not-found') {
+        // Ya no existía (reintento o borrada a mano): la cuenta está fuera.
+        console.log(`[ADMIN-DEL] ${uid} ya no existía en Authentication`);
+      } else {
+        authBorrado = false;
+        authError = e.message;
+        console.error(`[ADMIN-DEL] Authentication ${uid}:`, e.message);
+      }
+    }
+
+    if (!authBorrado) {
+      return res.status(500).json({
+        error: `Se borraron los datos, pero la cuenta de Authentication no se pudo eliminar (${authError}). Volvé a intentar.`,
+        uid,
+        resumen,
+        errores,
+      });
+    }
+
+    console.log(`[ADMIN-DEL] ✅ ${solicitante} eliminó a ${uid} → ${JSON.stringify(resumen)}`);
+    res.json({ ok: true, uid, auth: true, resumen, errores });
+  } catch (e) {
+    console.error('[ADMIN-DEL] Error:', e);
+    return res.status(500).json({ error: e.message, uid, resumen, errores });
+  }
+});
+
+console.log('[ADMIN] Endpoint cargado — POST /admin/eliminar-operador (borra cuenta + todos sus datos)');
+
+app.listen(3000, () => console.log('StarkGo API puerto 3000 v2.8 - lista'));
 
 // ════════════════════════════════════════════════════════════════
 //  MIKROFICHAS — Perfiles (Planes), Fichas y Dashboard
 // ════════════════════════════════════════════════════════════════
 
+// ── Llamada REST al router (RouterOS /rest) ─────────────────────────────
+// Intenta HTTPS 443 y, si no hay respuesta, HTTP 80: el router puede tener
+// habilitado `www-ssl` (443, necesita certificado), `www` (80) o los dos. La
+// guía de la app habilita `www` (80), así que sin este fallback el VPS tiraba
+// error aunque el túnel estuviera perfecto.
+// Si tampoco responde por 80, **rechaza** (igual que antes), así los endpoints
+// que la usan conservan su manejo de error.
 function mikrotikRest(host, usuario, clave, path, method, body) {
-  return new Promise((resolve, reject) => {
-    const auth = Buffer.from(`${usuario}:${clave}`).toString('base64');
-    const payload = body ? JSON.stringify(body) : null;
-    const req = https.request({
-      hostname: host, port: 443, path, method,
+  const auth = Buffer.from(`${usuario}:${clave}`).toString('base64');
+  const payload = body ? JSON.stringify(body) : null;
+
+  const intento = (puerto) => new Promise((resolve, reject) => {
+    const transporte = puerto === 443 ? https : http;
+    const req = transporte.request({
+      hostname: host, port: puerto, path, method,
       headers: {
         'Authorization': `Basic ${auth}`,
         'Content-Type': 'application/json',
         ...(payload ? { 'Content-Length': Buffer.byteLength(payload) } : {}),
       },
-      rejectUnauthorized: false,
+      rejectUnauthorized: false, // certificado autofirmado del MikroTik
     }, (res) => {
       let data = '';
       res.on('data', c => data += c);
@@ -4456,15 +4980,44 @@ function mikrotikRest(host, usuario, clave, path, method, body) {
       });
     });
     req.on('error', reject);
+    // Sin timeout, un puerto que no contesta dejaba la promesa colgada.
+    req.setTimeout(10000, () => req.destroy(new Error(`timeout en ${host}:${puerto}`)));
     if (payload) req.write(payload);
     req.end();
   });
+
+  return intento(443).catch((e443) => {
+    console.log(`[MIKROTIK] ${host}:443 no respondió (${e443.message}) → probando :80`);
+    return intento(80);
+  });
+}
+
+// ── IP con la que el VPS habla con el MikroTik (REST /api) ──────────────
+// IMPORTANTE: el VPS NO está en la red del usuario. Al router SOLO llega por el
+// túnel WireGuard, en la IP que la app registró como
+// `config_mikrotik.mikrotikTunelIp` (10.50.50.Y). Si se usa la IP local
+// (10.10.15.1, 192.168.1.1…) el REST nunca responde y la app muestra
+// "No pude leer los equipos del MikroTik" (y fallan el tracking de consumo,
+// los perfiles, las fichas y el dashboard).
+// Si la empresa todavía no tiene túnel, se usa la IP local (modo viejo).
+function ipMikrotikParaVps(cfg) {
+  const tunel = String((cfg && cfg.mikrotikTunelIp) || '').trim();
+  if (tunel) return tunel;
+  return String((cfg && cfg.mikrotikIp) || '').trim();
 }
 
 async function obtenerConfigDesdeApikey(apikey) {
   const snap = await db.collection('config_mikrotik').where('vpsApiKey', '==', apikey).limit(1).get();
   if (snap.empty) return null;
-  return { id: snap.docs[0].id, ...snap.docs[0].data() };
+  const cfg = { id: snap.docs[0].id, ...snap.docs[0].data() };
+  // Se normaliza ACÁ, en un solo lugar: así TODOS los endpoints que llaman al
+  // router con `cfg.mikrotikIp` (leases, perfiles, fichas, dashboard…) lo hacen
+  // por la IP del túnel. La IP local queda guardada en `mikrotikIpLocal` por si
+  // algún día hace falta mostrarla.
+  cfg.mikrotikIpLocal = String(cfg.mikrotikIp || '').trim();
+  const hostVps = ipMikrotikParaVps(cfg);
+  if (hostVps) cfg.mikrotikIp = hostVps;
+  return cfg;
 }
 
 function segundosDesdeDuracion(dias, horas, minutos, segundos) {
@@ -4502,6 +5055,25 @@ function generarCodigoFicha(longitud = 6) {
   return code;
 }
 
+// Igual que generarCodigoFicha() pero **sin repetir**: `existentes` trae los
+// códigos que ya están en uso (los usuarios del router + las fichas guardadas)
+// y se le van sumando los que se generan en este lote.
+// RouterOS NO rechaza dos usuarios con el mismo nombre, así que la única forma
+// de no dejar pines duplicados es chequear acá antes de crear.
+function generarCodigoFichaUnico(existentes, longitud = 6) {
+  for (let intento = 0; intento < 60; intento++) {
+    const codigo = generarCodigoFicha(longitud);
+    if (!existentes.has(codigo.toLowerCase())) {
+      existentes.add(codigo.toLowerCase());
+      return codigo;
+    }
+  }
+  // Último recurso (60 choques seguidos): código con marca de tiempo.
+  const codigo = `SG${Date.now().toString(36).slice(-5)}`;
+  existentes.add(codigo.toLowerCase());
+  return codigo;
+}
+
 function crearHotspotUserMikroTik(host, usuario, clave, login, pass, perfil, limitUptime) {
   const body = { name: login, password: pass, profile: perfil };
   // 'limit-uptime' es el TIEMPO TOTAL acumulado permitido para la ficha.
@@ -4534,17 +5106,23 @@ app.get('/mikrotik/leases', async (req, res) => {
   try {
     const cfg = await obtenerConfigDesdeApikey(apikey);
     if (!cfg) return res.status(404).json({ error: 'Sin config MikroTik' });
+    // El VPS llega al router por el TÚNEL (10.50.50.Y): `cfg.mikrotikIp` ya
+    // viene normalizado por obtenerConfigDesdeApikey.
+    const host = cfg.mikrotikIp;
     const r = await mikrotikRest(
-      cfg.mikrotikIp, cfg.mikrotikUser, cfg.mikrotikPass,
+      host, cfg.mikrotikUser, cfg.mikrotikPass,
       '/rest/ip/dhcp-server/lease', 'GET'
     );
     if (r.status >= 400) {
       return res.status(502).json({
-        error: `El MikroTik respondió ${r.status}`,
+        error: `El MikroTik (${host}) respondió ${r.status}`,
         detalle: typeof r.body === 'string' ? r.body.slice(0, 200) : r.body,
         pista:
-          'Revisá que el servicio www-ssl (o www) esté habilitado y que el VPS ' +
-          'llegue al router (es el mismo que usa el tracking de consumo).',
+          `El VPS habla con el router por el túnel: ${host}. Revisá: ` +
+          '(1) que el túnel esté arriba (en el VPS: wg show wg0 con handshake), ' +
+          '(2) que el servicio www (80) o www-ssl (443) esté habilitado en el ' +
+          'router y permita 10.50.50.0/24, y (3) la regla de firewall del ' +
+          'MikroTik que acepta in-interface=wg1.',
       });
     }
     const leases = (Array.isArray(r.body) ? r.body : []).map((l) => ({
@@ -4779,10 +5357,40 @@ app.post('/hotspot/generar-fichas', async (req, res) => {
       console.error('[FICHAS] No se pudo leer el perfil:', e.message);
     }
 
+    // ── Códigos que NO existan ya ────────────────────────────────────────
+    // RouterOS permite crear dos usuarios con el MISMO nombre (no da error), así
+    // que si el código se repite quedan pines duplicados. Acá se leen los
+    // usuarios que ya tiene el router + las fichas guardadas de esta empresa y
+    // se generan códigos nuevos contra ese set.
+    const existentes = new Set();
+    try {
+      const us = await mikrotikRest(cfg.mikrotikIp, cfg.mikrotikUser, cfg.mikrotikPass,
+        '/rest/ip/hotspot/user', 'GET');
+      if (Array.isArray(us.body)) {
+        us.body.forEach((u) => {
+          const n = String(u.name || '').trim().toLowerCase();
+          if (n) existentes.add(n);
+        });
+      }
+    } catch (e) {
+      console.error('[FICHAS] No pude leer los usuarios del router:', e.message);
+    }
+    try {
+      const previas = await db.collection('fichas_vauches')
+        .where('propietarioUid', '==', cfg.propietarioUid).get();
+      previas.docs.forEach((d) => {
+        const n = String((d.data() || {}).codigo || '').trim().toLowerCase();
+        if (n) existentes.add(n);
+      });
+    } catch (e) {
+      console.error('[FICHAS] No pude leer las fichas guardadas:', e.message);
+    }
+    console.log(`[FICHAS] ${existentes.size} códigos ya usados (router + Firestore)`);
+
     const fichas = [];
     const batch = db.batch();
     for (let i = 0; i < cantidad; i++) {
-      const codigo = generarCodigoFicha();
+      const codigo = generarCodigoFichaUnico(existentes);
       await crearHotspotUserMikroTik(cfg.mikrotikIp, cfg.mikrotikUser, cfg.mikrotikPass, codigo, codigo, perfil, limitUptime);
       const ref = db.collection('fichas_vauches').doc();
       batch.set(ref, {
@@ -5036,8 +5644,8 @@ function wgClaveValida(pk) {
 //
 //  Una PublicKey de WireGuard es base64: puede contener '+' y '/'. Firestore
 //  NO admite '/' en el id de un documento y tira:
-//    "Value for argument \"documentPath\" must point to a document, but was
-//     \".../...\". Your path does not contain an even number of components."
+//    "Value for argument "documentPath" must point to a document, but was
+//     ".../...". Your path does not contain an even number of components."
 //  → el alta del peer fallaba con HTTP 500.
 //
 //  Solución: el doc se guarda con un id "seguro" (base64url: '+' → '-',
@@ -5338,6 +5946,186 @@ app.get('/wg/info', async (req, res) => {
       pool: WG_POOL,
     });
   } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ── GET /wg/diag — diagnóstico del túnel para UNA API Key ───────────────
+// Responde "¿mi API Key y mi MikroTik están bien en el VPS?" sin entrar por
+// SSH (también sirve cuando "registré y guardó, pero el túnel no anda"):
+//
+//   curl "http://5.161.88.42:3000/wg/diag?apikey=sg_XXXX"
+//
+// Devuelve SOLO la información del dueño de esa API Key (nunca la de otra
+// empresa): si la clave es válida (y si ya estaba en el cache), lo guardado en
+// Firestore, si el peer del MikroTik está en `wg0.static.conf` y aplicado en la
+// interfaz, el handshake real, la ruta de la subred de antenas y el
+// ip_forward. Al final, `revisar`, con las causas ya interpretadas.
+app.get('/wg/diag', async (req, res) => {
+  const { apikey } = req.query;
+  const enCache = !!apikey && apikeysValidas.has(apikey);
+  const valida = await validarApikey(apikey);
+  if (!valida) {
+    return res.status(401).json({
+      ok: false,
+      apikeyValida: false,
+      apikeyEnCache: enCache,
+      error:
+        'No autorizado: esa API Key no está en `config_mikrotik.vpsApiKey` de ninguna empresa.',
+      pista:
+        'Abrí Config. MikroTik, revisá "Tu clave de acceso" y tocá Guardar; reintentá. ' +
+        'Desde la v2.6 el VPS refresca su cache de claves al instante.',
+    });
+  }
+  try {
+    const cfg = await obtenerConfigDesdeApikey(apikey);
+    if (!cfg) {
+      return res.status(404).json({
+        ok: false,
+        apikeyValida: true,
+        error: 'La API Key existe en el cache pero no encontré su `config_mikrotik` en Firestore.',
+      });
+    }
+    const uid = cfg.propietarioUid;
+    const pub = String(cfg.mikrotikPublicKey || '').trim();
+    const tunelIp = String(cfg.mikrotikTunelIp || '').trim();
+    const subredLocal = String(cfg.subredLocal || '').trim();
+    const ipLocal = String(cfg.ipLocal || '').trim();
+    const staticConf = wgLeer(WG_STATIC_FILE);
+    const wg0Conf = wgLeer(WG_CONF);
+    const peerEnStatic = !!pub && staticConf.includes(`PublicKey = ${pub}`);
+    const peerEnWg0 = !!pub && wg0Conf.includes(`PublicKey = ${pub}`);
+    // Subred de antenas REAL del túnel: la que guardó el VPS en vpn_config.
+    let redAntenas = null;
+    try {
+      const vpn = await db.collection('vpn_config').doc(uid).get();
+      redAntenas = vpn.exists ? vpn.data().redAntenas || null : null;
+    } catch (e) {
+      console.error('[WG] diag: error leyendo vpn_config:', e.message);
+    }
+    // Estado real de la interfaz: `wg show <iface> dump`
+    // (1ª línea = interfaz; después una línea por peer, separada por TAB).
+    const dump = wgSh(`wg show ${WG_IFACE} dump`);
+    let peerAplicado = false;
+    let endpoint = null;
+    let handshakeSegundos = null;
+    let transferenciaRx = null;
+    let transferenciaTx = null;
+    if (dump) {
+      for (const linea of dump.split('\n').slice(1)) {
+        const c = linea.split('\t');
+        if (c[0] !== pub) continue;
+        peerAplicado = true;
+        endpoint = c[2] || null;
+        const hs = Number(c[4] || 0);
+        handshakeSegundos = hs > 0 ? Math.max(0, Math.round(Date.now() / 1000) - hs) : null;
+        transferenciaRx = Number(c[5] || 0);
+        transferenciaTx = Number(c[6] || 0);
+      }
+    }
+    const rutas = redAntenas ? wgSh('ip route show') : '';
+    const rutaSubred = redAntenas
+      ? rutas.split('\n').find((l) => l.trim().startsWith(`${redAntenas.split('/')[0]}/`)) || null
+      : null;
+    const ipForward = wgSh('sysctl -n net.ipv4.ip_forward');
+    // Lo que uno miraría a mano por SSH, ya interpretado.
+    const revisar = [];
+    if (!pub) {
+      revisar.push(
+        'El MikroTik todavía NO está registrado: no hay `mikrotikPublicKey` ' +
+          '(Configurar VPN → "Registrar el MikroTik en el VPS").'
+      );
+    }
+    if (!tunelIp) {
+      revisar.push(
+        'Falta la IP del túnel del MikroTik: en la app tocá "Generar IP del túnel" y volvé a registrar.'
+      );
+    }
+    if (pub && !peerEnStatic) {
+      revisar.push(`El peer del MikroTik no está en ${WG_STATIC_FILE}: volvé a registrarlo desde la app.`);
+    }
+    if (pub && !peerEnWg0) {
+      revisar.push(
+        `El peer no quedó en ${WG_CONF}: subí el index.js actualizado al VPS y reiniciá el servicio ` +
+          '(pm2 restart starkgo-api).'
+      );
+    }
+    if (!dump) {
+      revisar.push(
+        `No pude leer "wg show ${WG_IFACE}": el servicio quizá no corre como root o la interfaz está abajo. ` +
+          `Revisá: wg show · systemctl status wg-quick@${WG_IFACE}`
+      );
+    }
+    if (pub && dump && !peerAplicado) {
+      revisar.push(
+        `El peer está en el archivo pero NO aplicado en vivo: ` +
+          `wg syncconf ${WG_IFACE} <(wg-quick strip ${WG_IFACE}) (o wg-quick down/up ${WG_IFACE}).`
+      );
+    }
+    if (peerAplicado && handshakeSegundos === null) {
+      revisar.push(
+        'El MikroTik nunca hizo handshake: revisá en el router `wg1` (Endpoint del VPS, Public Key del ' +
+          'servidor, Allowed Addresses `10.50.50.0/24` y Keepalive) y que tenga internet.'
+      );
+    }
+    if (handshakeSegundos !== null && handshakeSegundos > 180) {
+      revisar.push(
+        `El último handshake fue hace ${handshakeSegundos}s: el router está apagado/sin internet o el ` +
+          'Keepalive no llega.'
+      );
+    }
+    if (redAntenas && !rutaSubred) {
+      revisar.push(
+        `Falta la ruta ${redAntenas} por ${WG_IFACE} en el VPS (la agrega el VPS al registrar: ` +
+          'revisá el log del servicio).'
+      );
+    }
+    if (subredLocal && redAntenas && subredLocal !== redAntenas) {
+      revisar.push(
+        `Ojo: \`subredLocal\` guardada (${subredLocal}) no es igual a la subred de antenas del túnel ` +
+          `(${redAntenas}). Para WireGuard y las rutas manda la del túnel, que es la dirección de red ` +
+          '(ej. 10.10.15.0/24).'
+      );
+    }
+    if (revisar.length === 0) {
+      revisar.push('✅ Todo en orden: la API Key es válida y el peer del MikroTik está aplicado en el VPS.');
+    }
+    res.json({
+      ok: true,
+      apiVersion: 'v2.8',
+      apikeyValida: true,
+      apikeyEnCache: enCache,
+      uid,
+      mikrotik: {
+        tunelIp: tunelIp || null,
+        publicKey: pub ? `${pub.slice(0, 10)}…${pub.slice(-4)}` : null,
+        publicKeyValida: pub ? wgClaveValida(pub) : false,
+        registradoEn:
+          cfg.mikrotikRegistradoEn && cfg.mikrotikRegistradoEn.toDate
+            ? cfg.mikrotikRegistradoEn.toDate().toISOString()
+            : null,
+        subredLocal: subredLocal || null,
+        ipLocal: ipLocal || null,
+        peerEnWg0StaticConf: peerEnStatic,
+        peerEnWg0Conf: peerEnWg0,
+      },
+      redAntenas, // subred de antenas del túnel (vpn_config.redAntenas)
+      wg: {
+        interfaz: WG_IFACE,
+        corriendo: !!dump,
+        peerAplicado,
+        endpoint, // IP:puerto del MikroTik (null = todavía no se conectó)
+        handshakeSegundos,
+        transferenciaRx,
+        transferenciaTx,
+        rutaSubred,
+        ipForward,
+      },
+      peersDinamicos: (await db.collection('wg_peers').get()).size,
+      revisar,
+    });
+  } catch (e) {
+    console.error('[WG] diag error:', e.message);
     res.status(500).json({ error: e.message });
   }
 });

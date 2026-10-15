@@ -41,6 +41,22 @@ class MikrotikLocalApi {
     );
   }
 
+  // ─────────────────────────────────────────────────────────────
+  // Aviso de cambios a las demás pantallas del panel local
+  //
+  // El panel local (DashboardLocalWidget) usa un IndexedStack: las 4 pestañas
+  // se crean UNA sola vez al abrir. Por eso, si creabas un perfil en *Perfiles*,
+  // la pestaña *Fichas* seguía con la lista vieja y el perfil nuevo "no
+  // aparecía" en el selector hasta tocar "Recargar". Con este notifier cada
+  // cambio avisa y las otras pestañas recargan solas.
+  // ─────────────────────────────────────────────────────────────
+  final ValueNotifier<int> cambios = ValueNotifier<int>(0);
+
+  /// Emite un tick para que las otras pantallas recarguen sus datos.
+  void notificarCambio() {
+    cambios.value = cambios.value + 1;
+  }
+
   // ✅ Conecta, hace login y ejecuta un comando. Cierra el socket al final.
   Future<List<Map<String, dynamic>>> _ejecutar(
     String ruta, {
@@ -157,6 +173,50 @@ class MikrotikLocalApi {
       '/ip/hotspot/user/remove',
       atributos: ['=.id=$id'],
     );
+  }
+
+  /// Nombres de las fichas que YA existen en el router (en minúsculas).
+  /// Se usa para no volver a crear un pin con el mismo código (RouterOS permite
+  /// usuarios repetidos con el mismo nombre, así que hay que evitarlo acá).
+  Future<Set<String>> nombresFichasExistentes() async {
+    final usuarios = await obtenerFichas();
+    return usuarios
+        .map((u) => (u['name'] ?? '').toString().trim().toLowerCase())
+        .where((n) => n.isNotEmpty)
+        .toSet();
+  }
+
+  /// ¿Ya existe una ficha con ese nombre en el router?
+  Future<bool> existeFicha(String codigo) async {
+    final nombre = codigo.trim().toLowerCase();
+    final usuarios = await obtenerFichas();
+    return usuarios.any(
+      (u) => (u['name'] ?? '').toString().trim().toLowerCase() == nombre,
+    );
+  }
+
+  /// Borra las fichas **duplicadas** (dos o más usuarios con el mismo nombre)
+  /// que hayan quedado en el router: deja UNA por nombre y borra el resto.
+  /// Devuelve cuántas borró (0 = no había duplicados).
+  ///
+  /// Se conserva la que más tiempo/navegación tenga a favor (mayor `uptime`
+  /// restante no es medible, así que se conserva la primera del router que es
+  /// la más antigua y la que el cliente ya pudo haber usado).
+  Future<int> eliminarFichasDuplicadas() async {
+    final usuarios = await obtenerFichas();
+    final vistos = <String>{};
+    final borrar = <String>[];
+    for (final u in usuarios) {
+      final nombre = (u['name'] ?? '').toString().trim().toLowerCase();
+      final id = (u['.id'] ?? '').toString();
+      if (nombre.isEmpty || id.isEmpty) continue;
+      if (vistos.add(nombre)) continue; // la primera se conserva
+      borrar.add(id);
+    }
+    for (final id in borrar) {
+      await borrarFicha(id);
+    }
+    return borrar.length;
   }
 
   /// Aplica/actualiza el 'limit-uptime' (tiempo TOTAL) de una ficha existente.

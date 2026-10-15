@@ -395,45 +395,172 @@ class _HotspotDesignWidgetState extends State<HotspotDesignWidget> {
     }
   }
 
+  /// Guía visible: qué datos exige el MikroTik en ESTA página + el prompt listo
+  /// para pegar en la IA (se puede leer acá mismo y copiar con un botón).
+  void _mostrarGuiaHtml() {
+    final info = _infoPagina(_paginaActual);
+    showDialog(
+      context: context,
+      builder: (dialogContext) => Dialog(
+        backgroundColor: Colors.transparent,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+        child: Container(
+          padding: const EdgeInsets.all(18),
+          constraints: const BoxConstraints(maxHeight: 580),
+          decoration: BoxDecoration(color: _C.surface, borderRadius: BorderRadius.circular(20)),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(color: _C.accent.withOpacity(0.12), borderRadius: BorderRadius.circular(12)),
+                  child: const Icon(Icons.menu_book_rounded, color: _C.accent, size: 20),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text('Guía del HTML · ${_paginaActual.etiqueta}',
+                        style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 15, fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 2),
+                    Text('Los datos que el MikroTik exige en esta página',
+                        style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 11)),
+                  ]),
+                ),
+              ]),
+              const SizedBox(height: 14),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text('1) Obligatorio en esta página',
+                        style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 4),
+                    Text(info.variables, style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 11.5, height: 1.45)),
+                    const SizedBox(height: 14),
+                    Text('2) Reglas generales',
+                        style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 4),
+                    Text(kReglasGeneralesIa, style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 11.5, height: 1.45)),
+                    const SizedBox(height: 14),
+                    Text('3) Prompt listo para pegar en la IA',
+                        style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 6),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(11),
+                      decoration: BoxDecoration(
+                        color: _C.surfaceDim,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: _C.border),
+                      ),
+                      child: SelectableText(
+                        _promptDePagina(_paginaActual),
+                        style: GoogleFonts.robotoMono(color: _C.textPri, fontSize: 10.5, height: 1.45),
+                      ),
+                    ),
+                  ]),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _copiarPromptParaIA,
+                    icon: const Icon(Icons.copy_rounded, size: 15),
+                    label: Text('Copiar prompt', style: GoogleFonts.spaceGrotesk(fontSize: 11.5, fontWeight: FontWeight.w600)),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: _C.primary,
+                      side: BorderSide(color: _C.primary.withOpacity(0.4)),
+                      padding: const EdgeInsets.symmetric(vertical: 11),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Container(
+                    decoration: BoxDecoration(color: _C.primary, borderRadius: BorderRadius.circular(10)),
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: () => Navigator.pop(dialogContext),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          child: Center(
+                            child: Text('Listo',
+                                style: GoogleFonts.spaceGrotesk(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 12.5)),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ]),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   void _usarPlantillaBase() {
     _htmlController.text = _plantillaPara(_paginaActual);
     _guardarBorrador();
     _snack('Plantilla base de ${_paginaActual.etiqueta} cargada', _C.primary);
   }
 
-  void _copiarPromptParaIA() {
-    final pagina = _paginaActual;
-    String prompt;
+  /// Prompt completo para la IA según la página que se esté editando.
+  /// Se usa para COPIARLO y también para MOSTRARLO dentro de la guía (antes vivía
+  /// solo dentro de _copiarPromptParaIA, así que no se podía leer).
+  String _promptDePagina(HotspotPagina pagina) {
     if (pagina == HotspotPagina.login) {
-      prompt = 'Genera un archivo HTML+CSS (todo en un solo archivo, con <style> interno) '
+      return 'Genera un archivo HTML+CSS (todo en un solo archivo, con <style> interno) '
           'para una página de login de hotspot WiFi de MikroTik. Diseño: [describe aquí lo que quieras]. '
           'Es obligatorio conservar exactamente: el <form name="login" action="\$(link-login-only)" method="post">, '
           'los campos ocultos dst y popup, los inputs name="username" y name="password", el botón submit, '
           'y la variable \$(error) visible en algún punto. El logo debe referenciarse como <img src="logo.png">. '
           'No uses scripts ni fuentes externas que requieran internet.';
-    } else if (pagina == HotspotPagina.status) {
-      prompt = 'Genera un archivo HTML+CSS (todo en un solo archivo, con <style> interno) '
+    }
+    if (pagina == HotspotPagina.status) {
+      return 'Genera un archivo HTML+CSS (todo en un solo archivo, con <style> interno) '
           'para la página de status de un hotspot WiFi de MikroTik (se muestra cuando el cliente ya está conectado). '
           'Diseño: [describe aquí lo que quieras]. '
           'Es obligatorio conservar las variables del router: \$(username), \$(ip), \$(uptime), \$(bytes-in-nice), '
           '\$(bytes-out-nice) y el enlace \$(link-logout) para desconectar. '
           'El logo debe referenciarse como <img src="logo.png">. No uses scripts ni fuentes externas.';
-    } else if (pagina == HotspotPagina.logout) {
-      prompt = 'Genera un archivo HTML+CSS (todo en un solo archivo, con <style> interno) '
+    }
+    if (pagina == HotspotPagina.logout) {
+      return 'Genera un archivo HTML+CSS (todo en un solo archivo, con <style> interno) '
           'para la página de logout de un hotspot WiFi de MikroTik (se muestra cuando el cliente se desconecta). '
           'Diseño: [describe aquí lo que quieras]. '
           'Debe incluir un enlace \$(link-login) para volver a conectar. '
           'El logo debe referenciarse como <img src="logo.png">. No uses scripts ni fuentes externas.';
-    } else {
-      prompt = 'Genera un archivo HTML+CSS (todo en un solo archivo, con <style> interno) '
-          'para la página de errores de un hotspot WiFi de MikroTik (se muestra cuando el login falla). '
-          'Diseño: [describe aquí lo que quieras]. '
-          'Es obligatorio conservar la variable \$(error) visible y un enlace \$(link-login) para reintentar. '
-          'El logo debe referenciarse como <img src="logo.png">. No uses scripts ni fuentes externas.';
     }
-    Clipboard.setData(ClipboardData(text: prompt));
+    return 'Genera un archivo HTML+CSS (todo en un solo archivo, con <style> interno) '
+        'para la página de errores de un hotspot WiFi de MikroTik (se muestra cuando el login falla). '
+        'Diseño: [describe aquí lo que quieras]. '
+        'Es obligatorio conservar la variable \$(error) visible y un enlace \$(link-login) para reintentar. '
+        'El logo debe referenciarse como <img src="logo.png">. No uses scripts ni fuentes externas.';
+  }
+
+  void _copiarPromptParaIA() {
+    Clipboard.setData(ClipboardData(text: _promptDePagina(_paginaActual)));
     _snack('Prompt copiado — pégalo en tu IA favorita', _C.success);
   }
+
+  /// Reglas generales que la IA debe respetar (van en la guía). El portal se
+  /// muestra SIN internet, así que nada externo puede fallar.
+  static const String kReglasGeneralesIa = 'Reglas para la IA:\n'
+      '· Un SOLO archivo HTML con el <style> adentro (el router no sirve CSS aparte).\n'
+      '· El logo va como <img src="logo.png"> y se sube desde el botón "Logo".\n'
+      '· Nada de fuentes, íconos ni scripts que se descarguen de internet: el cliente\n'
+      '  puede no tener salida a internet mientras ve el portal.\n'
+      '· Tiene que verse bien en el celular (pantalla angosta).\n'
+      '· Si querés un estilo propio, escribí "Diseño: …" en el prompt y la IA lo respeta.';
+
 
   Future<void> _elegirLogo() async {
     try {
@@ -519,11 +646,26 @@ class _HotspotDesignWidgetState extends State<HotspotDesignWidget> {
       }
       await _ftp.subirArchivos(archivos);
 
+      // Si el portal quedó DUPLICADO (una copia en `flash/hotspot/...` creada
+      // por Winbox, otro cliente FTP o un script viejo), la borramos al
+      // publicar: el router sirve la copia buena (`hotspot/login.html`).
+      var duplicados = <String>[];
+      try {
+        duplicados = await _ftp.limpiarDuplicado();
+      } catch (e) {
+        debugPrint('[Hotspot] No pude limpiar la copia duplicada: $e');
+      }
+
       await _historial.guardar(html: html, incluyoLogoNuevo: _logoBytes != null);
       await _guardarBorrador();
       await _cargarHistorial();
 
-      _snack('${_paginaActual.etiqueta} publicado en el router ✓', _C.success);
+      _snack(
+        duplicados.isEmpty
+            ? '${_paginaActual.etiqueta} publicado en el router ✓'
+            : '${_paginaActual.etiqueta} publicado ✓ · limpié la copia duplicada (${duplicados.join(', ')})',
+        _C.success,
+      );
     } catch (e) {
       _snack('Error al publicar: $e', _C.danger);
     } finally {
@@ -656,6 +798,12 @@ class _HotspotDesignWidgetState extends State<HotspotDesignWidget> {
         nombreArchivo: _paginaActual.archivo,
         contenido: Uint8List.fromList(version.html.codeUnits),
       );
+      // Igual que al publicar: dejamos una sola copia del portal.
+      try {
+        await _ftp.limpiarDuplicado();
+      } catch (e) {
+        debugPrint('[Hotspot] No pude limpiar la copia duplicada: $e');
+      }
       _htmlController.text = version.html;
       await _guardarBorrador();
       _snack('Versión anterior restaurada ✓', _C.success);
@@ -792,6 +940,9 @@ class _HotspotDesignWidgetState extends State<HotspotDesignWidget> {
         children: [
           _buildIntro(),
           const SizedBox(height: 16),
+          // 📖 Guía visible + prompt para la IA (con los datos que pide el router)
+          _buildGuiaHtml(),
+          const SizedBox(height: 16),
           if (widget.soloPortalVps) ...[
             _buildBannerVpsRemoto(),
             const SizedBox(height: 16),
@@ -808,7 +959,13 @@ class _HotspotDesignWidgetState extends State<HotspotDesignWidget> {
             _buildBotonPublicar(),
             const SizedBox(height: 16),
           ],
-          _buildPortalRemotoCard(),
+          // ⚠️ En modo LOCAL no se muestra nada del VPS: el editor del portal de
+          // pago (mora) vive en **VPN · Antenas → "Portal de pago (VPS)"**, así
+          // no se mezclan las dos cosas.
+          if (widget.soloPortalVps) ...[
+            _buildPortalRemotoCard(),
+            const SizedBox(height: 16),
+          ],
           const SizedBox(height: 20),
           _buildHistorial(),
         ],
@@ -875,6 +1032,75 @@ class _HotspotDesignWidgetState extends State<HotspotDesignWidget> {
     );
   }
 
+  /// Tarjeta visible **Guía + prompt para la IA**: dice qué datos exige el
+  /// MikroTik en la página que estás editando y deja copiar el prompt o abrir la
+  /// guía completa (antes solo existía el botón de copiar, escondido arriba).
+  Widget _buildGuiaHtml() {
+    final info = _infoPagina(_paginaActual);
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: _C.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: _C.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(color: _C.accent.withOpacity(0.12), borderRadius: BorderRadius.circular(10)),
+              child: const Icon(Icons.auto_awesome_rounded, color: _C.accent, size: 17),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text('Guía + prompt para la IA',
+                  style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 13.5, fontWeight: FontWeight.w700)),
+            ),
+          ]),
+          const SizedBox(height: 8),
+          Text(
+            '¿No tenés el diseño? Copiá el prompt (ya trae los datos que exige el MikroTik), '
+            'pegalo en tu IA y traé el HTML generado acá.',
+            style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 11.5, height: 1.4),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'En "${_paginaActual.etiqueta}" el router exige: ${info.variables}',
+            style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 10.5, height: 1.4),
+          ),
+          const SizedBox(height: 12),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            OutlinedButton.icon(
+              onPressed: _copiarPromptParaIA,
+              icon: const Icon(Icons.copy_rounded, size: 15),
+              label: Text('Copiar prompt', style: GoogleFonts.spaceGrotesk(fontSize: 11.5, fontWeight: FontWeight.w600)),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: _C.primary,
+                side: BorderSide(color: _C.primary.withOpacity(0.4)),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+            ),
+            OutlinedButton.icon(
+              onPressed: _mostrarGuiaHtml,
+              icon: const Icon(Icons.menu_book_rounded, size: 15),
+              label: Text('Ver guía completa', style: GoogleFonts.spaceGrotesk(fontSize: 11.5, fontWeight: FontWeight.w600)),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: _C.accent,
+                side: BorderSide(color: _C.accent.withOpacity(0.45)),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+            ),
+          ]),
+        ],
+      ),
+    );
+  }
+
   Widget _buildIntro() {
     return Container(
       padding: const EdgeInsets.all(16),
@@ -904,9 +1130,9 @@ class _HotspotDesignWidgetState extends State<HotspotDesignWidget> {
           Row(children: [
             Expanded(
               child: OutlinedButton.icon(
-                onPressed: _copiarPromptParaIA,
-                icon: const Icon(Icons.smart_toy_rounded, size: 15, color: Colors.white),
-                label: Text('Copiar prompt para IA', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 11.5)),
+                onPressed: _mostrarGuiaHtml,
+                icon: const Icon(Icons.menu_book_rounded, size: 15, color: Colors.white),
+                label: Text('Guía del HTML', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 11.5)),
                 style: OutlinedButton.styleFrom(
                   side: const BorderSide(color: Colors.white30),
                   padding: const EdgeInsets.symmetric(vertical: 10),

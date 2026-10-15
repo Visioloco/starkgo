@@ -1,4 +1,5 @@
 import 'package:stark_go/services/vps_service.dart';
+import 'package:stark_go/services/velocidad_utils.dart';
 import 'package:stark_go/pages/config_evolution_api/config_evolution_api_widget.dart';
 import 'package:stark_go/pages/config_velocidades/config_velocidades_widget.dart';
 import 'package:stark_go/widgets/consumo_widgets.dart';
@@ -592,10 +593,13 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
       if (numInt != null) updates['numero'] = numInt;
       updates['codigoPais'] = _selPais.codigo;
 
-      final ipAtn = _ctrlIpAtn.text.trim();
       final usuarioAtn = _ctrlUsuarioAtn.text.trim();
       final claveAtn = _ctrlClaveAtn.text.trim();
-      if (ipAtn.isNotEmpty) updates['ipatn'] = ipAtn;
+      // ⛔ `ipatn` NO se escribe al editar (el campo es de sólo lectura).
+      // La Simple Queue del MikroTik y el `ip-binding type=bypassed` del
+      // hotspot se crearon con la IP del ALTA: si la cambiáramos acá, el
+      // router seguiría limitando y blindando la IP vieja, y la nueva
+      // quedaría sin límite y capturada por el portal. Otra IP = otro cliente.
       if (usuarioAtn.isNotEmpty) updates['usuarioatn'] = usuarioAtn;
       if (claveAtn.isNotEmpty) updates['claveatn'] = claveAtn;
 
@@ -628,11 +632,19 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
         final velAnterior = raw['velocidadPlan']?.toString();
         final velNueva = _selVelocidad;
         if (velNueva != null && velNueva != velAnterior) {
-          final nombre = '${_ctrlNombre.text.trim()} ${_ctrlApellido.text.trim()}'.trim();
-          final ip = _ctrlIpAtn.text.trim().isNotEmpty ? _ctrlIpAtn.text.trim() : c.ipatn;
+          // Mismo nombre que se usó al CREAR el cliente: la Simple Queue del
+          // MikroTik se llama igual, así el router la ENCUENTRA y la
+          // actualiza (`set`). Si el nombre cambia, crea una cola NUEVA y la
+          // vieja sigue limitando al cliente.
+          final nombreCliente = nombreCola(_ctrlNombre.text, _ctrlApellido.text);
+          // La IP con máscara ('/32') o con espacios se limpia acá: el router
+          // rechaza un target= con basura y la cola nunca se aplicaba.
+          // Se usa SIEMPRE la IP guardada (`ipatn`): al editar es de sólo
+          // lectura, así que no puede llegar otra distinta a la del alta.
+          final ip = ipValida(c.ipatn) ?? '';
           ipCola = ip;
           colaOk = await VpsService.clienteCreado(
-            nombre: nombre,
+            nombre: nombreCliente,
             ip: ip,
             velocidad: velNueva,
           );
@@ -703,10 +715,10 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
   Future<void> _cambiarEstado(ClientesRecord cliente, Map<String, dynamic> raw) async {
     if (_selectedStatus == null) return;
 
-    if (_selectedStatus == 'mora' && _configCargada && !_configExiste) {
-      _mostrarDialogSinConfig();
-      return;
-    }
+    // Suspenderse NO depende de WhatsApp: el corte se hace en el MikroTik por
+    // la cola del VPS. Si no hay Evolution API sólo se avisa que no saldrá el
+    // mensaje (antes se abortaba todo y el cliente seguía navegando).
+    final bool sinWhatsApp = _selectedStatus == 'mora' && _configCargada && !_configExiste;
 
     final ok = await showDialog<bool>(
           context: context,
@@ -728,6 +740,11 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
                 if (_selectedStatus == 'mora')
                   TextSpan(
                       text: '\n\n📲 Se enviará un aviso de suspensión por WhatsApp al cliente.',
+                      style: TextStyle(color: _C.textSec, fontSize: 12, fontWeight: FontWeight.w500)),
+                if (_selectedStatus == 'inactivo')
+                  TextSpan(
+                      text: '\n\n🔌 Se suspenderá el servicio POR COMPLETO: el MikroTik le corta '
+                          'el internet y tampoco verá el portal de pago. No se le envía ningún mensaje.',
                       style: TextStyle(color: _C.textSec, fontSize: 12, fontWeight: FontWeight.w500)),
                 const TextSpan(text: '\n\n¿Estás seguro?'),
               ],
@@ -755,15 +772,17 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
     final nuevoStatus = _selectedStatus!;
     setState(() => _selectedStatus = null);
 
-    final ip = cliente.ipatn.trim();
-    final nombre = '${cliente.nombre} ${cliente.apellido ?? ''}'.trim();
+    final ip = ipValida(cliente.ipatn) ?? cliente.ipatn.trim();
+    // Mismo nombre que usa la Simple Queue del cliente (nombreCola): acá va
+    // en el `comment=` de la address-list y del ip-binding.
+    final nombre = nombreCola(cliente.nombre, cliente.apellido);
 
     // ── VpsService lee el apikey de Firestore automáticamente ──
     // Devuelve false si el VPS no aceptó el comando (API Key distinta o VPS
     // caído): el estado cambió en la app pero el router sigue igual.
     final bool statusOk = await VpsService.cambiarStatus(status: nuevoStatus, ip: ip, nombre: nombre);
 
-    if (nuevoStatus == 'mora') {
+    if (nuevoStatus == 'mora' && !sinWhatsApp) {
       final numero = cliente.numero.toString().trim();
       final planCliente = _pick(raw, 'planCliente') ?? '';
       final codigoPais = _pick(raw, 'codigoPais') ?? '+57';
@@ -786,13 +805,24 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Row(children: [
-          Icon(nuevoStatus == 'mora' ? Icons.block_rounded : Icons.check_circle_rounded, color: Colors.white, size: 18),
+          Icon(
+              nuevoStatus == 'mora'
+                  ? Icons.block_rounded
+                  : nuevoStatus == 'inactivo'
+                      ? Icons.wifi_off_rounded
+                      : Icons.check_circle_rounded,
+              color: Colors.white,
+              size: 18),
           const SizedBox(width: 8),
-          Text(
-            nuevoStatus == 'mora'
-                ? 'Servicio suspendido y cliente notificado por WhatsApp'
-                : 'Servicio ${_statusLabel(nuevoStatus).toLowerCase()} correctamente',
-            style: GoogleFonts.spaceGrotesk(color: Colors.white),
+          Expanded(
+            child: Text(
+              nuevoStatus == 'mora'
+                  ? 'Servicio suspendido y cliente notificado por WhatsApp'
+                  : nuevoStatus == 'inactivo'
+                      ? 'Servicio suspendido por completo (sin internet ni portal de pago)'
+                      : 'Servicio ${_statusLabel(nuevoStatus).toLowerCase()} correctamente',
+              style: GoogleFonts.spaceGrotesk(color: Colors.white),
+            ),
           ),
         ]),
         backgroundColor: _statusColor(nuevoStatus),
@@ -807,8 +837,9 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
             Expanded(
               child: Text(
                 'El estado se guardó en la app, pero el VPS no aceptó el comando '
-                'para la IP $ip. Revisá la API Key en Config. MikroTik y que el '
-                'VPS esté en línea.',
+                'para la IP $ip. Revisá la API Key en Config. MikroTik, que el '
+                'VPS esté en línea y que la "IP antena" del cliente sea una '
+                'IPv4 válida.',
                 style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 12.5),
               ),
             ),
@@ -819,6 +850,9 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
         ));
       }
+      // Se suspendió igual (el corte va por el MikroTik): sólo avisamos que el
+      // mensaje de WhatsApp no salió porque falta configurar Evolution API.
+      if (sinWhatsApp) _mostrarDialogSinConfig();
     }
   }
 
@@ -848,8 +882,8 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
               const SizedBox(width: 10),
               Expanded(
                   child: Text(
-                'Para poner un cliente en mora y enviar notificación por WhatsApp, '
-                'primero debes configurar Evolution API.',
+                'El cliente ya quedó SUSPENDIDO en el MikroTik, pero NO se le '
+                'envió el aviso por WhatsApp porque falta configurar Evolution API.',
                 style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 12),
               )),
             ]),
@@ -1259,6 +1293,10 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
     required Color color,
     TextInputType keyboardType = TextInputType.text,
     List<TextInputFormatter>? inputFormatters,
+    // `readOnly: true` → el campo se VE pero no se puede editar (ej: la IP de
+    // antena, que se define al CREAR el cliente). Se muestra con candado y en
+    // color apagado para que el operador entienda que es un dato fijo.
+    bool readOnly = false,
   }) {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Padding(
@@ -1269,7 +1307,9 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
         controller: controller,
         keyboardType: keyboardType,
         inputFormatters: inputFormatters,
-        style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 14, fontWeight: FontWeight.w500),
+        readOnly: readOnly,
+        style: GoogleFonts.spaceGrotesk(
+            color: readOnly ? _C.textSec : _C.textPri, fontSize: 14, fontWeight: FontWeight.w500),
         decoration: InputDecoration(
           prefixIcon: Container(
               margin: const EdgeInsets.fromLTRB(12, 8, 8, 8),
@@ -1277,8 +1317,11 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
               height: 34,
               decoration: BoxDecoration(color: color.withOpacity(0.1), borderRadius: BorderRadius.circular(8)),
               child: Icon(icon, color: color, size: 16)),
+          suffixIcon: readOnly
+              ? Icon(Icons.lock_rounded, color: _C.textSec.withOpacity(0.6), size: 15)
+              : null,
           filled: true,
-          fillColor: _C.surface,
+          fillColor: readOnly ? _C.border.withOpacity(0.22) : _C.surface,
           contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
           enabledBorder: OutlineInputBorder(borderSide: BorderSide(color: _C.border, width: 1.2), borderRadius: BorderRadius.circular(12)),
           focusedBorder: OutlineInputBorder(borderSide: BorderSide(color: color, width: 1.8), borderRadius: BorderRadius.circular(12)),
@@ -1426,7 +1469,31 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
                 child: Text('Editando', style: GoogleFonts.spaceGrotesk(color: _C.warning, fontSize: 10, fontWeight: FontWeight.w700))),
           ]),
           const SizedBox(height: 16),
-          _editField(controller: _ctrlIpAtn, label: 'IP ANTENA', icon: Icons.router_rounded, color: _C.accent),
+          // ⛔ LA IP DE ANTENA ES DE SÓLO LECTURA AL EDITAR: con esa IP se creó
+          // la Simple Queue (megas) y el `ip-binding type=bypassed` del hotspot
+          // en el alta. Si se pudiera cambiar acá, el router seguiría
+          // limitando y blindando la IP VIEJA y la nueva quedaría sin límite y
+          // capturada por el portal. Otra IP = otro cliente (alta nueva).
+          _editField(
+              controller: _ctrlIpAtn,
+              label: 'IP ANTENA',
+              icon: Icons.router_rounded,
+              color: _C.accent,
+              readOnly: true),
+          Padding(
+              padding: const EdgeInsets.only(left: 2, top: 5),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Padding(
+                    padding: const EdgeInsets.only(top: 1),
+                    child: Icon(Icons.lock_rounded, color: _C.textSec.withOpacity(0.7), size: 12)),
+                const SizedBox(width: 5),
+                Expanded(
+                    child: Text(
+                        'La IP se guarda al CREAR el cliente: con ella se crea la cola de velocidad (y el '
+                        'blindaje del hotspot, si tenés activado el portal de morosos). No se edita; si el '
+                        'equipo cambió de IP, creá un cliente nuevo.',
+                        style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 10.5, height: 1.35))),
+              ])),
           const SizedBox(height: 10),
           _editField(controller: _ctrlUsuarioAtn, label: 'USUARIO ANTENA', icon: Icons.person_pin_rounded, color: _C.accent),
           const SizedBox(height: 10),
@@ -1547,6 +1614,16 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
                                 style:
                                     GoogleFonts.spaceGrotesk(color: isSelected ? _C.whatsapp : _C.textSec.withOpacity(0.5), fontSize: 8)),
                           ])),
+                    if (opt == 'inactivo' && !isCurrent)
+                      Padding(
+                          padding: const EdgeInsets.only(top: 3),
+                          child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                            Icon(Icons.wifi_off_rounded, size: 9, color: isSelected ? _C.warning : _C.textSec.withOpacity(0.5)),
+                            const SizedBox(width: 2),
+                            Text('sin internet',
+                                style:
+                                    GoogleFonts.spaceGrotesk(color: isSelected ? _C.warning : _C.textSec.withOpacity(0.5), fontSize: 8)),
+                          ])),
                   ]),
                 ),
               ),
@@ -1567,7 +1644,11 @@ class _DetalleClienteWidgetState extends State<DetalleClienteWidget> {
                   const Icon(Icons.check_rounded, color: Colors.white, size: 18),
                   const SizedBox(width: 8),
                   Text(
-                    _selectedStatus == 'mora' ? 'Suspender y notificar por WhatsApp' : 'Confirmar → ${_statusLabel(_selectedStatus)}',
+                    _selectedStatus == 'mora'
+                        ? 'Suspender y notificar por WhatsApp'
+                        : _selectedStatus == 'inactivo'
+                            ? 'Suspender por completo (sin servicio ni portal)'
+                            : 'Confirmar → ${_statusLabel(_selectedStatus)}',
                     style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w700),
                   ),
                 ]),

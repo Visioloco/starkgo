@@ -1,4 +1,5 @@
 import 'package:stark_go/services/vps_service.dart';
+import 'package:stark_go/services/velocidad_utils.dart';
 import 'package:stark_go/pages/config_velocidades/config_velocidades_widget.dart';
 import 'package:stark_go/pages/leases_mikrotik/leases_mikrotik_widget.dart';
 import '/backend/backend.dart';
@@ -565,8 +566,11 @@ class _CrearUsuarioWidgetState extends State<CrearUsuarioWidget> {
       //  · blinda esa IP del portal cautivo (ip-binding bypassed).
       // Devuelve false si el VPS no aceptó los comandos: en ese caso el
       // cliente queda guardado pero el router NO recibe nada (hay que avisar).
+      // El nombre se arma con nombreCola(...) para que sea EXACTAMENTE el
+      // mismo que usa Detalle cliente al cambiarle los megas (si no, el router
+      // crea una segunda Simple Queue y la vieja sigue limitando).
       final colaOk = await VpsService.clienteCreado(
-        nombre: '${_model.textController1.text.trim()} ${_model.textController2.text.trim()}',
+        nombre: nombreCola(_model.textController1.text, _model.textController2.text),
         ip: _model.antna ?? '',
         velocidad: _velocidad ?? '',
       );
@@ -735,6 +739,34 @@ class _CrearUsuarioWidgetState extends State<CrearUsuarioWidget> {
                           keyboardType: TextInputType.numberWithOptions(decimal: true),
                           inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[\d.]'))],
                           validator: (val) => _validarIp(val, requerida: true),
+                        ),
+                        // ⚠️ Aviso: la IP se fija en el ALTA y no se puede cambiar
+                        // después. Con esta IP se crean la Simple Queue (megas) y
+                        // el `ip-binding type=bypassed` del hotspot; si se editara
+                        // luego, el router seguiría limitando/blindando la vieja.
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Padding(
+                                  padding: EdgeInsets.only(top: 1),
+                                  child: Icon(Icons.lock_rounded,
+                                      size: 12, color: _C.warning),
+                                ),
+                                const SizedBox(width: 5),
+                                Expanded(
+                                  child: Text(
+                                    'Esta IP queda FIJA y no se edita después: con ella se crea la cola '
+                                    'de velocidad (y el blindaje del hotspot, si tenés activado el portal '
+                                    'de morosos). Si el equipo cambia de IP, creá un cliente nuevo.',
+                                    style: GoogleFonts.spaceGrotesk(
+                                        color: _C.warning,
+                                        fontSize: 10.5,
+                                        height: 1.3),
+                                  ),
+                                ),
+                              ]),
                         ),
                         // 🔎 Traer la IP real del MikroTik (leases DHCP):
                         // conectás la antena, el router le da una IP y la elegís

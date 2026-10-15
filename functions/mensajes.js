@@ -53,14 +53,19 @@ const DELAY_ENTRE_MENSAJES = 2500;
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 // Encola un bloqueo MikroTik llamando al endpoint /bloquear del index.js
-async function encolarBloqueoMikrotik(apikey, ip, nombre) {
+//   suspender=true → SUSPENSIÓN TOTAL (cliente 'inactivo'): además del corte
+//   (address-list `morosos`), el VPS restaura el bypass del hotspot para que el
+//   cliente tampoco vea el portal de pago. Sin servicio y sin mensajes.
+async function encolarBloqueoMikrotik(apikey, ip, nombre, { suspender = false } = {}) {
   try {
     const url = `http://127.0.0.1:${PUERTO_PRINCIPAL}/bloquear`;
-    const res = await fetchJson(url, {
-      body: { apikey, ip, nombre },
-    });
+    const body = { apikey, ip, nombre };
+    if (suspender) body.suspender = true;
+    const res = await fetchJson(url, { body });
     if (res.status === 200) {
-      console.log(`[FACTURACIÓN] 🔒 Encolado bloqueo MikroTik: ${nombre} (${ip})`);
+      console.log(
+        `[FACTURACIÓN] ${suspender ? '🔌 Encolada SUSPENSIÓN TOTAL' : '🔒 Encolado bloqueo'} MikroTik: ${nombre} (${ip})`
+      );
     } else {
       console.error(`[FACTURACIÓN] ⚠️ No se pudo encolar bloqueo MikroTik (${res.status}): ${nombre}`);
     }
@@ -142,11 +147,23 @@ async function obtenerConfigEmpresa(uid) {
   return doc.data();
 }
 
+// ⚠️ MENSAJES AUTOMÁTICOS APAGADOS (switch en la app: Config Evolution API)
+//
+// Los 4 chequeos de más abajo comparan DOS formas: `false` (booleano) y el
+// texto "false". Antes era sólo `config.mensajesAutomaticos === false`
+// (estricto): si el valor quedaba guardado como TEXTO —por ejemplo escrito
+// desde la consola de Firebase o por una versión vieja— la comparación NO lo
+// detectaba y los mensajes automáticos se seguían enviando aunque el switch
+// estuviera apagado. Sin configurar (undefined) = ACTIVADOS, como siempre.
+
 function normalizarNumero(numero, codigoPais = '+57') {
   if (!numero) return null;
-  let num = numero.toString().replace(/[\s\-\(\)]/g, '');
+  // Sólo dígitos: si el número está guardado como '+57 300 123 4567' había que
+  // sacarle el '+', los espacios y los puntos o salía '57+5730…' y Evolution
+  // nunca lo entregaba (el mensaje automático se perdía en silencio).
+  let num = numero.toString().replace(/[^0-9]/g, '');
   if (num.startsWith('0')) num = num.substring(1);
-  const prefijo = codigoPais.replace('+', '');
+  const prefijo = (codigoPais || '+57').replace('+', '');
   if (!num.startsWith(prefijo)) num = `${prefijo}${num}`;
   if (num.length < 10) return null;
   return num;
@@ -253,7 +270,7 @@ async function ejecutarRecordatorios() {
       const config = await obtenerConfigEmpresa(op.uid);
 
       // Si el operador desactivó los mensajes automáticos, no se envía nada.
-      if (config && config.mensajesAutomaticos === false) {
+      if (config && (config.mensajesAutomaticos === false || String(config.mensajesAutomaticos).toLowerCase() == 'false')) {
         console.log(`[AUTOMÁTICOS] uid=${op.uid} mensajes automáticos desactivados, saltando`);
         continue;
       }
@@ -307,7 +324,7 @@ async function ejecutarPasarAMora() {
       const config = await obtenerConfigEmpresa(op.uid);
 
       // Si el operador desactivó los mensajes automáticos, no se envía nada.
-      if (config && config.mensajesAutomaticos === false) {
+      if (config && (config.mensajesAutomaticos === false || String(config.mensajesAutomaticos).toLowerCase() == 'false')) {
         console.log(`[AUTOMÁTICOS] uid=${op.uid} mensajes automáticos desactivados, saltando`);
         continue;
       }
@@ -349,7 +366,7 @@ async function ejecutarCorteServicio() {
       const config = await obtenerConfigEmpresa(op.uid);
 
       // Si el operador desactivó los mensajes automáticos, no se envía nada.
-      if (config && config.mensajesAutomaticos === false) {
+      if (config && (config.mensajesAutomaticos === false || String(config.mensajesAutomaticos).toLowerCase() == 'false')) {
         console.log(`[AUTOMÁTICOS] uid=${op.uid} mensajes automáticos desactivados, saltando`);
         continue;
       }
@@ -376,9 +393,12 @@ async function ejecutarCorteServicio() {
         const nombre = `${cliente.nombre || ''} ${cliente.apellido || ''}`.trim();
         const ip     = (cliente.ipatn || '').trim();
         const numero = normalizarNumero(cliente.numero, cliente.codigoPais || '+57');
-        // Encolar bloqueo MikroTik vía el servidor principal (index.js)
+        // Encolar el corte MikroTik vía el servidor principal (index.js).
+        // El cliente pasa a 'inactivo' → SUSPENSIÓN TOTAL: el VPS corta el
+        // servicio Y le devuelve el bypass del hotspot para que tampoco vea el
+        // portal de pago (un cliente 'inactivo' no debe tener NINGÚN servicio).
         if (apikey && ip) {
-          await encolarBloqueoMikrotik(apikey, ip, nombre);
+          await encolarBloqueoMikrotik(apikey, ip, nombre, { suspender: true });
         }
         await cliente.ref.update({ status: 'inactivo', fechaCorte: admin.firestore.Timestamp.now() });
         console.log(`[FACTURACIÓN] 🔴 ${nombre} → inactivo`);
@@ -463,7 +483,7 @@ async function ejecutarCobrosStarlinks() {
       const config = await obtenerConfigEmpresa(op.uid);
 
       // Si el operador desactivó los mensajes automáticos, no se envía nada.
-      if (config && config.mensajesAutomaticos === false) {
+      if (config && (config.mensajesAutomaticos === false || String(config.mensajesAutomaticos).toLowerCase() == 'false')) {
         console.log(`[AUTOMÁTICOS] uid=${op.uid} mensajes automáticos desactivados, saltando`);
         continue;
       }

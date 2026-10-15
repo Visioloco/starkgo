@@ -10,6 +10,11 @@ import '/services/vps_service.dart';
 import '/services/antenas_service.dart';
 import '../config_perfiles/config_perfiles_widget.dart';
 import '../vpn/config_vpn_widget.dart';
+// ✅ NUEVO — acceso directo desde Config. MikroTik a TODO lo que antes estaba
+// repartido en otras pantallas (túnel/antenas, IPs del router y velocidades).
+import '../vpn/vpn_widget.dart';
+import '../config_velocidades/config_velocidades_widget.dart';
+import '../leases_mikrotik/leases_mikrotik_widget.dart';
 
 // ✅ NUEVO: CONEXIÓN LOCAL MIKROTIK
 import '../config_mikrotik_local/conectar_mikrotik_local_widget.dart';
@@ -225,6 +230,22 @@ class _NavCard extends StatelessWidget {
   }
 }
 
+// ─────────────────────────────────────────────────────────────────────────
+// Estado de un paso del resumen "Puesta en marcha" (Config. MikroTik).
+// `manual` = no se puede detectar desde la app (el operador lo pega una vez
+// en WinBox); es informativo, NO es un error.
+// ─────────────────────────────────────────────────────────────────────────
+enum _EstadoPaso { listo, pendiente, manual, error }
+
+class _PasoSetup {
+  /// Id dentro de `_seccionKey` (a qué tarjeta salta al tocarlo).
+  final String seccion;
+  final String titulo;
+  final _EstadoPaso estado;
+  final String detalle;
+  const _PasoSetup(this.seccion, this.titulo, this.estado, this.detalle);
+}
+
 class _SchedulerDropdown extends StatelessWidget {
   final int? value;
   final ValueChanged<int?> onChanged;
@@ -318,10 +339,42 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
   /// lo que ya está guardado a nombre del usuario.
   bool _configCargada = false;
 
+  // ── PUESTA EN MARCHA (todo en una sola pantalla) ───────────────────────
+  // Cada paso del resumen apunta a su tarjeta dentro de ESTA pantalla.
+  final Map<String, GlobalKey> _seccionKey = {
+    'datos': GlobalKey(),
+    'api': GlobalKey(),
+    'script': GlobalKey(),
+    'scheduler': GlobalKey(),
+    'cola': GlobalKey(),
+    'morosos': GlobalKey(),
+    'portal': GlobalKey(),
+    'tunel': GlobalKey(),
+  };
+
+  /// Lleva la pantalla hasta la tarjeta de un paso del resumen.
+  /// Si esa tarjeta todavía no está montada (el script y el scheduler recién
+  /// aparecen después de guardar) avisa en vez de quedarse quieto.
+  void _irASeccion(String id) {
+    final ctx = _seccionKey[id]?.currentContext;
+    if (ctx == null) {
+      _snack('Guardá la configuración para desbloquear ese paso.', _C.warning);
+      return;
+    }
+    Scrollable.ensureVisible(
+      ctx,
+      duration: const Duration(milliseconds: 450),
+      curve: Curves.easeInOut,
+      alignment: 0.03,
+    );
+  }
+
   // ── Estado de la cola del VPS (¿el MikroTik ya aplicó los comandos?) ──
   bool _consultandoCola = false;
   ColaEstadoVps? _cola;
   String? _colaError;
+  // Diagnóstico: los comandos RouterOS exactos que el VPS le entrega al router.
+  bool _consultandoDiag = false;
 
   /// Consulta GET /cola/estado para saber si lo que se encoló (Simple Queues,
   /// bindings bypassed, bloqueos) ya lo aplicó el MikroTik.
@@ -343,6 +396,110 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
     } finally {
       if (mounted) setState(() => _consultandoCola = false);
     }
+  }
+
+  /// Pide GET /cola/diag y muestra el texto RouterOS EXACTO que el VPS le
+  /// entrega al MikroTik, más el historial de entregas y confirmaciones.
+  /// Responde dos preguntas: ¿llegó el comando al VPS? ¿lo aplicó el router?
+  Future<void> _verComandos() async {
+    if (_consultandoDiag) return;
+    setState(() => _consultandoDiag = true);
+    Map<String, dynamic>? d;
+    try {
+      d = await VpsService.diagnosticoCola();
+    } finally {
+      if (mounted) setState(() => _consultandoDiag = false);
+    }
+    if (!mounted) return;
+    if (d == null) {
+      _snack('No pude consultar el VPS. Revisá la API Key, que el VPS esté en '
+          'línea y que corra la versión con /cola/diag.', _C.danger);
+      return;
+    }
+
+    final enVuelo =
+        d['enVuelo'] is Map ? Map<String, dynamic>.from(d['enVuelo'] as Map) : null;
+    final pendientes = (d['pendientes'] as List?) ?? const [];
+    final historial = (d['historial'] as List?) ?? const [];
+    final rsc = (enVuelo != null ? enVuelo['rsc'] : d['rscPendiente'] ?? '').toString();
+    final int entregas = (enVuelo?['entregas'] as num?)?.toInt() ?? 0;
+    final int enVueloComandos = (enVuelo?['comandos'] as num?)?.toInt() ?? 0;
+    // El síntoma que explica "no cambia nada": el router baja el lote una y
+    // otra vez y nunca confirma → el /import está fallando en alguna línea.
+    final bool sospecha = enVuelo != null && entregas > 1;
+
+    final sb = StringBuffer();
+    sb.writeln('Pendientes en el VPS: ${pendientes.length}');
+    if (enVuelo != null) {
+      sb.writeln('En vuelo (bajado por el router, sin confirmar): '
+          '$enVueloComandos comando(s) · entregado $entregas vez/veces, hace '
+          '${enVuelo['edadSegundos'] ?? '?'}s');
+    } else {
+      sb.writeln('En vuelo: 0 (nada bajado por el router)');
+    }
+    sb.writeln('Última confirmación del router: ${d['ultimaConfirmacion'] ?? 'NUNCA'}');
+    if (entregas == 0 && pendientes.isNotEmpty) {
+      sb.writeln('\n⚠️ Los comandos están ENCOLADOS pero el MikroTik todavía '
+          'no pidió la cola: revisá el scheduler starkgo-scheduler.');
+    }
+    if (sospecha) {
+      sb.writeln('\n⚠️ El router bajó el mismo lote $entregas veces y NUNCA '
+          'confirmó: el /import está fallando en el RouterOS (una línea con '
+          'error corta TODO el archivo). Copiá el texto de abajo y pegalo en '
+          'WinBox → New Terminal para ver cuál línea falla.');
+    }
+
+    if (historial.isNotEmpty) {
+      sb.writeln('\nHistorial (últimos lotes):');
+      for (final h in historial) {
+        final m = h is Map ? Map<String, dynamic>.from(h) : <String, dynamic>{};
+        sb.writeln('· ${m['comandos']} comando(s) · entregas: ${m['entregas']} · '
+            '${m['confirmado'] == true ? 'CONFIRMADO ${m['confirmadoEn']}' : 'SIN confirmar'}');
+      }
+    }
+
+    final texto = sb.toString();
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: Row(children: [
+          Icon(sospecha ? Icons.error_outline_rounded : Icons.terminal_rounded,
+              color: sospecha ? _C.danger : _C.primary, size: 20),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text('Comandos que se le envían al MikroTik',
+                style: GoogleFonts.spaceGrotesk(fontWeight: FontWeight.w700, fontSize: 15)),
+          ),
+        ]),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: SingleChildScrollView(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(texto,
+                  style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 11.5, height: 1.45)),
+              const SizedBox(height: 10),
+              Text(rsc.isEmpty ? 'No hay ningún comando pendiente ni en vuelo.' : rsc,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 10.5, height: 1.35)),
+            ]),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Clipboard.setData(ClipboardData(text: rsc));
+              _snack('Comando copiado', _C.success);
+            },
+            child: Text('Copiar comando',
+                style: GoogleFonts.spaceGrotesk(color: _C.primary, fontWeight: FontWeight.w600)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text('Cerrar', style: GoogleFonts.spaceGrotesk(color: _C.textSec)),
+          ),
+        ],
+      ),
+    );
   }
 
   String _generarApiKey(String uid) {
@@ -643,22 +800,38 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
                           _buildBanner().animate().fadeIn(duration: 350.ms).slideY(begin: 0.04, end: 0),
                           const SizedBox(height: 16),
 
+                          // ── TODO EN UNA SOLA PANTALLA: resumen con el estado real ──
+                          // (datos, clave del VPS, script, scheduler, cola, morosos,
+                          //  portal y túnel: se toca un paso y salta a su tarjeta)
+                          _buildPuestaEnMarchaCard()
+                              .animate()
+                              .fadeIn(duration: 350.ms, delay: 20.ms)
+                              .slideY(begin: 0.05, end: 0),
+                          const SizedBox(height: 16),
+
                           // ── PASO 0 — Device-Mode ──
                           _buildDeviceModeCard().animate().fadeIn(duration: 350.ms, delay: 40.ms).slideY(begin: 0.05, end: 0),
                           const SizedBox(height: 14),
 
                           // API Key
-                          _Section(
+                          KeyedSubtree(
+                            key: _seccionKey['api'],
+                            child: _Section(
                             icon: Icons.vpn_key_rounded,
                             color: _C.purple,
                             title: 'Tu clave de acceso',
                             subtitle: 'Identifica tu MikroTik en el sistema',
                             children: [_buildApiKeyReadonly(), _buildInfoApiKey()],
-                          ).animate().fadeIn(duration: 350.ms, delay: 100.ms).slideY(begin: 0.05, end: 0),
+                          ))
+                              .animate()
+                              .fadeIn(duration: 350.ms, delay: 100.ms)
+                              .slideY(begin: 0.05, end: 0),
                           const SizedBox(height: 14),
 
                           // Datos MikroTik
-                          _Section(
+                          KeyedSubtree(
+                            key: _seccionKey['datos'],
+                            child: _Section(
                             icon: Icons.router_rounded,
                             color: _C.accent,
                             title: 'Datos del MikroTik',
@@ -716,11 +889,16 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
                                   validator: _validarIpLocalOpcional),
                               _buildInfoRedLocal(),
                             ],
-                          ).animate().fadeIn(duration: 350.ms, delay: 200.ms).slideY(begin: 0.05, end: 0),
+                          ))
+                              .animate()
+                              .fadeIn(duration: 350.ms, delay: 200.ms)
+                              .slideY(begin: 0.05, end: 0),
                           const SizedBox(height: 14),
 
                           // ── Todo lo del túnel vive en "Configurar VPN" ──
-                          Container(
+                          KeyedSubtree(
+                            key: _seccionKey['tunel'],
+                            child: Container(
                             padding: const EdgeInsets.all(14),
                             decoration: BoxDecoration(
                               color: _C.pppoe.withOpacity(0.06),
@@ -756,10 +934,11 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
                               ),
                             ]),
                           ),
+                          ),
 
                           const SizedBox(height: 14),
 
-                          // ── Herramientas de Hotspot ──
+                          // ── Herramientas: todo lo demás, desde acá ──
                           _buildHerramientasHotspot().animate().fadeIn(duration: 350.ms, delay: 240.ms).slideY(begin: 0.05, end: 0),
                           const SizedBox(height: 14),
 
@@ -779,15 +958,30 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
 
                           // Instrucciones en tres pasos
                           if (_model.scriptVisible) ...[
-                            _buildScriptCard().animate().fadeIn(duration: 400.ms).slideY(begin: 0.05, end: 0),
+                            KeyedSubtree(key: _seccionKey['script'], child: _buildScriptCard())
+                                .animate()
+                                .fadeIn(duration: 400.ms)
+                                .slideY(begin: 0.05, end: 0),
                             const SizedBox(height: 14),
-                            _buildSchedulerCard().animate().fadeIn(duration: 400.ms, delay: 80.ms).slideY(begin: 0.05, end: 0),
+                            KeyedSubtree(key: _seccionKey['scheduler'], child: _buildSchedulerCard())
+                                .animate()
+                                .fadeIn(duration: 400.ms, delay: 80.ms)
+                                .slideY(begin: 0.05, end: 0),
                             const SizedBox(height: 14),
-                            _buildEstadoColaCard().animate().fadeIn(duration: 400.ms, delay: 100.ms).slideY(begin: 0.05, end: 0),
+                            KeyedSubtree(key: _seccionKey['cola'], child: _buildEstadoColaCard())
+                                .animate()
+                                .fadeIn(duration: 400.ms, delay: 100.ms)
+                                .slideY(begin: 0.05, end: 0),
                             const SizedBox(height: 14),
-                            _buildFirewallRuleCard().animate().fadeIn(duration: 400.ms, delay: 120.ms).slideY(begin: 0.05, end: 0),
+                            KeyedSubtree(key: _seccionKey['morosos'], child: _buildFirewallRuleCard())
+                                .animate()
+                                .fadeIn(duration: 400.ms, delay: 120.ms)
+                                .slideY(begin: 0.05, end: 0),
                             const SizedBox(height: 14),
-                            _buildGuiaPortalCard().animate().fadeIn(duration: 400.ms, delay: 140.ms).slideY(begin: 0.05, end: 0),
+                            KeyedSubtree(key: _seccionKey['portal'], child: _buildGuiaPortalCard())
+                                .animate()
+                                .fadeIn(duration: 400.ms, delay: 140.ms)
+                                .slideY(begin: 0.05, end: 0),
                             const SizedBox(height: 14),
                           ],
 
@@ -802,13 +996,196 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
     );
   }
 
-  // ── Herramientas de Hotspot: Perfiles y Modo Local ────────────────
+  // ══════════════════════════════════════════════════════════════════════
+  //  PUESTA EN MARCHA · TODO DESDE ESTA PANTALLA
+  //  Índice con el estado REAL de cada paso: lee lo que ya hay en los campos
+  //  y lo último que contestó el VPS (no le manda nada al router). Al tocar
+  //  un paso la pantalla salta a su tarjeta; desde acá también se guarda y
+  //  se verifica la cola sin bajar hasta el final.
+  // ══════════════════════════════════════════════════════════════════════
+  Widget _buildPuestaEnMarchaCard() {
+    final String ip = _model.mikrotikIpController?.text.trim() ?? '';
+    final String user = _model.mikrotikUserController?.text.trim() ?? '';
+    final String pass = _model.mikrotikPassController?.text.trim() ?? '';
+    final String apiKey = _model.vpsApiKeyController?.text.trim() ?? '';
+    final bool datosOk = ip.isNotEmpty && user.isNotEmpty && pass.isNotEmpty;
+    final bool apiOk = apiKey.isNotEmpty;
+    final bool colaOk = _cola != null && _cola!.todoAplicado;
+    final int min = _model.schedulerMinutos ?? 2;
+
+    final List<_PasoSetup> pasos = [
+      _PasoSetup(
+        'datos',
+        'Datos del MikroTik',
+        datosOk ? _EstadoPaso.listo : _EstadoPaso.pendiente,
+        datosOk ? 'IP $ip · usuario $user · red y puerta de enlace guardadas' : 'Completá IP, usuario y contraseña del router',
+      ),
+      _PasoSetup(
+        'api',
+        'Clave del VPS (API Key)',
+        apiOk ? _EstadoPaso.listo : _EstadoPaso.pendiente,
+        apiOk ? 'Identifica tu MikroTik ante el VPS' : 'Se genera sola al abrir esta pantalla (no la cambies)',
+      ),
+      _PasoSetup('script', 'Script starkgo-sync', _EstadoPaso.manual,
+          'Copialo y pegalo en WinBox → System → Scripts (Paso 1)'),
+      _PasoSetup('scheduler', 'Scheduler cada $min min', _EstadoPaso.manual,
+          'Pega el comando en New Terminal: es lo que consulta el VPS (Paso 2)'),
+      _PasoSetup(
+        'cola',
+        'VPS ↔ MikroTik (cola de comandos)',
+        colaOk ? _EstadoPaso.listo : (_colaError != null ? _EstadoPaso.error : _EstadoPaso.pendiente),
+        colaOk ? 'El router ya aplicó todo lo encolado' : (_colaError ?? 'Tocá "Verificar cola" para comprobarlo'),
+      ),
+      _PasoSetup('morosos', 'Regla de bloqueo a morosos', _EstadoPaso.manual,
+          'Una sola vez en IP → Firewall → Filter: chain=forward, src-list morosos, drop (Paso 3)'),
+      if (_portalMorosos)
+        _PasoSetup(
+          'portal',
+          'Portal de pago (hotspot)',
+          colaOk ? _EstadoPaso.listo : _EstadoPaso.pendiente,
+          'Walled garden + login.html + blindaje de las IPs (PORTAL_MOROSOS.md)',
+        ),
+      _PasoSetup('tunel', 'Túnel / VPN (acceso remoto del VPS)', _EstadoPaso.manual,
+          'Se configura en "Configurar VPN" (WireGuard) · sin abrir puertos'),
+    ];
+
+    final int pendientes = pasos
+        .where((p) => p.estado == _EstadoPaso.pendiente || p.estado == _EstadoPaso.error)
+        .length;
+    final bool listo = datosOk && apiOk && colaOk;
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(colors: [_C.dark, Color(0xFF1E293B)]),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: (listo ? _C.success : _C.warning).withOpacity(0.45), width: 1.4),
+        boxShadow: [BoxShadow(color: _C.dark.withOpacity(0.22), blurRadius: 16, offset: const Offset(0, 6))],
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+                color: (listo ? _C.success : _C.warning).withOpacity(0.18), borderRadius: BorderRadius.circular(11)),
+            child: Icon(listo ? Icons.verified_rounded : Icons.checklist_rounded,
+                color: listo ? _C.success : _C.warning, size: 20),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('Puesta en marcha — todo desde acá',
+                  style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 2),
+              Text(
+                  listo
+                      ? 'Tu MikroTik quedó listo: la app ya puede crear clientes, cobrar y cortar.'
+                      : '$pendientes paso(s) por completar. Toca cada uno para ir a su tarjeta.',
+                  style: GoogleFonts.spaceGrotesk(color: Colors.white70, fontSize: 10.5, height: 1.35)),
+            ]),
+          ),
+        ]),
+        const SizedBox(height: 12),
+        ...pasos.map(_buildPasoSetup),
+        const SizedBox(height: 2),
+        Row(children: [
+          Expanded(
+            child: OutlinedButton.icon(
+              onPressed: _consultandoCola ? null : _consultarCola,
+              icon: _consultandoCola
+                  ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                  : const Icon(Icons.refresh_rounded, size: 16, color: Colors.white),
+              label: Text(_consultandoCola ? 'Consultando…' : 'Verificar cola',
+                  style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
+              style: OutlinedButton.styleFrom(
+                side: const BorderSide(color: Colors.white24),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: OutlinedButton.icon(
+              onPressed: _model.guardando ? null : _guardar,
+              icon: _model.guardando
+                  ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                  : const Icon(Icons.save_rounded, size: 16, color: Colors.white),
+              label: Text(_model.guardando ? 'Guardando…' : 'Guardar',
+                  style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
+              style: OutlinedButton.styleFrom(
+                side: const BorderSide(color: Colors.white24),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              ),
+            ),
+          ),
+        ]),
+      ]),
+    );
+  }
+
+  /// Una fila del resumen: icono según el estado, nombre, detalle y salto.
+  Widget _buildPasoSetup(_PasoSetup p) {
+    Color color;
+    IconData icon;
+    String chip;
+    switch (p.estado) {
+      case _EstadoPaso.listo:
+        color = _C.success;
+        icon = Icons.check_circle_rounded;
+        chip = 'LISTO';
+        break;
+      case _EstadoPaso.error:
+        color = _C.danger;
+        icon = Icons.error_rounded;
+        chip = 'REVISAR';
+        break;
+      case _EstadoPaso.manual:
+        color = _C.pppoe;
+        icon = Icons.construction_rounded;
+        chip = 'A MANO';
+        break;
+      default:
+        color = _C.warning;
+        icon = Icons.radio_button_unchecked_rounded;
+        chip = 'PENDIENTE';
+    }
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => _irASeccion(p.seccion),
+        borderRadius: BorderRadius.circular(12),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 2),
+          child: Row(children: [
+            Icon(icon, color: color, size: 17),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(p.titulo,
+                    style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w600)),
+                const SizedBox(height: 1),
+                Text(p.detalle, style: GoogleFonts.spaceGrotesk(color: Colors.white54, fontSize: 10, height: 1.3)),
+              ]),
+            ),
+            const SizedBox(width: 6),
+            Text(chip,
+                style: GoogleFonts.spaceGrotesk(color: color, fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: 0.4)),
+            const SizedBox(width: 4),
+            const Icon(Icons.chevron_right_rounded, color: Colors.white30, size: 16),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  // ── Herramientas: TODO lo que antes estaba regado en otras páginas ──
   Widget _buildHerramientasHotspot() {
     return _Section(
       icon: Icons.build_circle_rounded,
       color: _C.pppoe,
-      title: 'Herramientas de Hotspot',
-      subtitle: 'Perfiles y conexión directa',
+      title: 'Herramientas y editores',
+      subtitle: 'Túnel, portal, IPs del router, perfiles y más — todo desde acá',
       children: [
         // ✅ NUEVO: Modo Local
         _NavCard(
@@ -829,6 +1206,59 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
           onTap: () => Navigator.push(
             context,
             MaterialPageRoute(builder: (_) => const ConfigPerfilesWidget()),
+          ),
+        ),
+        // ✅ NUEVO: acceso directo al túnel y a las antenas (antes sólo se
+        // llegaba desde el menú principal).
+        _NavCard(
+          icon: Icons.hub_rounded,
+          color: _C.pppoe,
+          title: 'Túnel / VPN (acceso remoto del VPS)',
+          subtitle: 'WireGuard: así el VPS maneja tu MikroTik sin abrir puertos',
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const ConfigVpnWidget()),
+          ),
+        ),
+        _NavCard(
+          icon: Icons.remember_me_rounded,
+          color: _C.primary,
+          title: 'Antenas y sectoriales (VPN)',
+          subtitle: 'Ver el túnel, las antenas y las sectoriales ya creadas',
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const VpnWidget()),
+          ),
+        ),
+        // ✅ NUEVO: el editor del portal de pago estaba escondido dentro de la
+        // tarjeta de firewall; ahora se entra directo desde acá.
+        _NavCard(
+          icon: Icons.web_rounded,
+          color: _C.accent,
+          title: 'Diseño del portal de pago',
+          subtitle: 'Editar la página que ve el cliente y publicarla en el VPS',
+          onTap: _abrirEditorPortalPago,
+        ),
+        // ✅ NUEVO: IPs que reparte el router (DHCP) — leases del MikroTik.
+        _NavCard(
+          icon: Icons.dns_rounded,
+          color: _C.warning,
+          title: 'IPs del MikroTik (leases DHCP)',
+          subtitle: 'Ver qué IP tiene cada equipo y dejarla fija',
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const LeasesMikrotikWidget()),
+          ),
+        ),
+        // ✅ NUEVO: los megas que la app usa al crear el cliente (Simple Queue).
+        _NavCard(
+          icon: Icons.speed_rounded,
+          color: _C.success,
+          title: 'Velocidades / planes de la app',
+          subtitle: 'Los megas con los que la app crea el cliente en el router',
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const ConfigVelocidadesWidget()),
           ),
         ),
       ],
@@ -1221,6 +1651,27 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
         ]),
         const SizedBox(height: 6),
         Text(detalle(), style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 10.5, height: 1.4)),
+        const SizedBox(height: 4),
+        // Diagnóstico: el comando RouterOS exacto que el VPS le entrega al
+        // router (sirve para ver si llegó y en qué línea falla el /import).
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            onPressed: _consultandoDiag ? null : _verComandos,
+            icon: _consultandoDiag
+                ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                : Icon(Icons.terminal_rounded, size: 15, color: color),
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            label: Text(
+              _consultandoDiag ? 'Consultando…' : 'Ver los comandos que se le mandan al router',
+              style: GoogleFonts.spaceGrotesk(color: color, fontSize: 11, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ),
       ]),
     );
   }
@@ -1315,8 +1766,9 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
               'Con el hotspot activo, CADA cliente necesita su binding "bypassed" '
               'para que NO le salga el portal cautivo. Los clientes NUEVOS creados '
               'o reactivados desde la app lo reciben automáticamente (el VPS lo '
-              'encola en el próximo ciclo del scheduler, con o sin el portal de '
-              'morosos activado). Para los que ya existían, pega el comando 3 '
+              'encola en el próximo ciclo del scheduler) SIEMPRE QUE tengas '
+              'activado el portal de morosos más abajo; con el portal apagado la '
+              'app no toca el hotspot. Para los que ya existían, pega el comando 3 '
               'ANTES de activar el hotspot y re-ejecútalo cada vez que agregues '
               'clientes/colas.',
               style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 10.5, height: 1.35)),
@@ -1497,10 +1949,12 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
                     style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 13, fontWeight: FontWeight.w700)),
                 const SizedBox(height: 2),
                 Text(
-                    'Opcional: al suspender, esa IP queda cautiva y ve el '
-                    'login/hotspot con tu info de pago en vez de solo '
-                    '"sin internet". Requiere hotspot + página subida '
-                    '(ver PORTAL_MOROSOS.md).',
+                    'ENCENDIDO: al suspender, esa IP queda cautiva (ve tu portal '
+                    'de pago) y al reactivar se le devuelve el acceso directo. Se '
+                    'mandan los comandos del hotspot (ip-binding).\n'
+                    'APAGADO: no se toca el hotspot; suspender sólo agrega la IP a '
+                    'la lista `morosos` (el corte).\n'
+                    'Requiere hotspot + página subida (ver PORTAL_MOROSOS.md).',
                     style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 10.5, height: 1.35)),
               ]),
             ),
@@ -1777,7 +2231,7 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
           Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text('Config. MikroTik', style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 20, fontWeight: FontWeight.w800)),
-            Text('Router + Scheduler + PPPoE', style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 12)),
+            Text('Todo en uno: Router + VPS + App', style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 12)),
           ])),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -1811,9 +2265,9 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
           const SizedBox(width: 14),
           Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text('Conecta tu MikroTik', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
+            Text('Tu MikroTik + el VPS, listos para la app', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
             const SizedBox(height: 3),
-            Text('Bloqueos + Queues + PPPoE. Compatible RouterOS v6 y v7.',
+            Text('Todo en una pantalla: datos, script, scheduler, bloqueos, portal y túnel. RouterOS v6 y v7.',
                 style: GoogleFonts.spaceGrotesk(color: Colors.white60, fontSize: 11)),
           ])),
         ]),

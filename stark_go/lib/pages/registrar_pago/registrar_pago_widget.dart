@@ -1,5 +1,6 @@
 import 'package:stark_go/services/vps_service.dart';
 import 'package:stark_go/services/finanzas_cobros_service.dart';
+import 'package:stark_go/services/pago_mensaje.dart';
 
 import '/backend/backend.dart';
 import '/flutter_flow/flutter_flow_theme.dart';
@@ -238,27 +239,24 @@ class _RegistrarPagoWidgetState extends State<RegistrarPagoWidget> {
     return '57$num';
   }
 
+  // El texto del comprobante vive en lib/services/pago_mensaje.dart
+  // (construirComprobantePago) para poder testearlo sin Firebase ni red.
   String _construirMensaje({
     required String nombre,
     required String referencia,
     required String fecha,
     required String valor,
     required String metodoPago,
-  }) {
-    String valorFormateado = valor;
-    try {
-      final int v = int.parse(valor.replaceAll(RegExp(r'[^\d]'), ''));
-      valorFormateado =
-          '\$${v.toString().replaceAllMapped(RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'), (m) => '${m[1]}.')}';
-    } catch (_) {
-      valorFormateado = '\$$valor';
-    }
-    return '📄 *Comprobante de Pago Recibido*\n\n'
-        'Hola $nombre 👋, hemos registrado tu pago exitosamente ✅\n\n'
-        '🧾 *Referencia:* $referencia\n📅 *Fecha:* $fecha\n'
-        '💰 *Valor:* $valorFormateado\n💳 *Método:* $metodoPago\n\n'
-        '🙏 ¡Gracias por tu pago! Tu servicio está activo.\nBendiciones 🌟';
-  }
+    String comentario = '',
+  }) =>
+      construirComprobantePago(
+        nombre: nombre,
+        referencia: referencia,
+        fecha: fecha,
+        valor: valor,
+        metodoPago: metodoPago,
+        comentario: comentario,
+      );
 
   Future<void> _enviarWhatsappEvolution({
     required String nombre,
@@ -267,6 +265,7 @@ class _RegistrarPagoWidgetState extends State<RegistrarPagoWidget> {
     required String fecha,
     required String valor,
     required String metodoPago,
+    String comentario = '',
   }) async {
     final instancia = await _obtenerInstanciaEvolution();
     if (instancia == null) {
@@ -287,7 +286,8 @@ class _RegistrarPagoWidgetState extends State<RegistrarPagoWidget> {
         referencia: referencia,
         fecha: fecha,
         valor: valor,
-        metodoPago: metodoPago);
+        metodoPago: metodoPago,
+        comentario: comentario);
     try {
       final url = Uri.parse(
           '${instancia.serverUrl}/message/sendText/${instancia.instanceName}');
@@ -415,7 +415,7 @@ class _RegistrarPagoWidgetState extends State<RegistrarPagoWidget> {
       // 3. Desbloquear en MikroTik (apikey dinámico desde config_mikrotik/{uid})
       await _desbloquearVPS();
 
-      // 4. Enviar WhatsApp comprobante
+      // 4. Enviar WhatsApp comprobante (incluye el comentario opcional)
       await _enviarWhatsappEvolution(
         nombre: widget.nombre ?? '',
         numero: widget.numero,
@@ -423,6 +423,7 @@ class _RegistrarPagoWidgetState extends State<RegistrarPagoWidget> {
         fecha: _model.textController3.text,
         valor: _model.textController2.text,
         metodoPago: metodoPago,
+        comentario: _model.textController4.text,
       );
 
       if (mounted) context.pushNamed(HomeWidget.routeName);

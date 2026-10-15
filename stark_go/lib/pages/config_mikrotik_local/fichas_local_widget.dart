@@ -86,6 +86,9 @@ class _FichasLocalWidgetState extends State<FichasLocalWidget> {
 
   // Limpieza de fichas ya USADAS y CADUCADAS (las nuevas nunca se borran)
   bool _limpiandoCaducadas = false;
+
+  /// Limpieza de pines DUPLICADOS en el router (mismo código dos veces).
+  bool _limpiandoDuplicados = false;
   bool _autoLimpiarCaducadas = true;
 
   /// Preferencia guardada: ¿el usuario dejó activada la limpieza automática?
@@ -100,15 +103,26 @@ class _FichasLocalWidgetState extends State<FichasLocalWidget> {
   @override
   void initState() {
     super.initState();
+    // Otra pestaña del panel (ej. *Perfiles*) puede crear/borrar perfiles
+    // mientras esta está viva (el panel usa IndexedStack): al avisar,
+    // recargamos para que el perfil nuevo aparezca en el selector.
+    widget.api.cambios.addListener(_alCambiarPerfiles);
     _inicializar();
     _programarAutoLimpieza();
   }
 
   @override
   void dispose() {
+    widget.api.cambios.removeListener(_alCambiarPerfiles);
     _timerAutoLimpiar?.cancel();
     _cantidadCtrl.dispose();
     super.dispose();
+  }
+
+  /// Recarga cuando OTRA pantalla del panel local cambió los datos del router.
+  void _alCambiarPerfiles() {
+    if (!mounted || isLoading) return;
+    _cargarDatos();
   }
 
   /// Carga la preferencia del switch "Auto" y recién ahí pide los datos:
@@ -196,31 +210,56 @@ class _FichasLocalWidgetState extends State<FichasLocalWidget> {
       error = null;
     });
     try {
-      final results = await Future.wait([
-        widget.api.obtenerFichas(),
-        widget.api.obtenerPerfiles(),
-      ]);
-      if (!mounted) return;
-      setState(() {
-        fichas = results[0];
-        perfiles = results[1];
-        if (perfiles.isNotEmpty) {
-          final existe = perfiles.any((p) => p['name']?.toString() == _perfilSeleccionado);
-          if (_perfilSeleccionado == null || !existe) {
-            _perfilSeleccionado = perfiles.first['name']?.toString();
-          }
-        } else {
+      // 1) PERFILES primero y por separado: son los que llenan el selector
+      //    "PERFIL" de la tarjeta de fichas. Antes las dos llamadas iban en un
+      //    Future.wait: si UNA fallaba, ninguna lista se cargaba y el perfil
+      //    recién creado "no aparecía" en el selector.
+      try {
+        final res = await widget.api.obtenerPerfiles();
+        if (!mounted) return;
+        setState(() {
+          perfiles = res;
+          _ajustarPerfilSeleccionado();
+        });
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          error = _mensajeError(e);
+          perfiles = [];
           _perfilSeleccionado = null;
-        }
-      });
+        });
+      }
+      // 2) FICHAS: si fallan, se avisa pero NO se pierde la lista de perfiles.
+      try {
+        final res = await widget.api.obtenerFichas();
+        if (!mounted) return;
+        setState(() => fichas = res);
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          final msg = 'No pude leer las fichas del router: ${_mensajeError(e)}';
+          error = (error == null || error!.isEmpty) ? msg : '$error · $msg';
+        });
+      }
       if (_autoLimpiarCaducadas) {
         await _limpiarFichasCaducadas(preguntar: false);
       }
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => error = _mensajeError(e));
     } finally {
       if (mounted) setState(() => isLoading = false);
+    }
+  }
+
+  /// Deja seleccionado un perfil que exista de verdad en el router: el que ya
+  /// estaba elegido o, si desapareció, el primero de la lista.
+  void _ajustarPerfilSeleccionado() {
+    if (perfiles.isEmpty) {
+      _perfilSeleccionado = null;
+      return;
+    }
+    final existe =
+        perfiles.any((p) => p['name']?.toString() == _perfilSeleccionado);
+    if (_perfilSeleccionado == null || !existe) {
+      _perfilSeleccionado = perfiles.first['name']?.toString();
     }
   }
 
@@ -327,6 +366,100 @@ class _FichasLocalWidgetState extends State<FichasLocalWidget> {
       }
     } finally {
       if (mounted) setState(() => _limpiandoCaducadas = false);
+    }
+  }
+
+  /// Borra los pines **duplicados** del router (el mismo código cargado dos
+  /// veces: pasa si la generación se repitió desde otro teléfono o si algo la
+  /// volvió a correr). Deja UN pin por código y borra el resto.
+  Future<void> _quitarDuplicados() async {
+    // Cuántos códigos están repetidos (para el aviso).
+    final conteo = <String, int>{};
+    for (final f in fichas) {
+      final n = (f['name'] ?? '').toString().trim().toLowerCase();
+      if (n.isEmpty) continue;
+      conteo[n] = (conteo[n] ?? 0) + 1;
+    }
+    final repetidos = conteo.values.where((c) => c > 1).length;
+
+    final confirmar = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => Dialog(
+        backgroundColor: Colors.transparent,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 24),
+        child: Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(color: _C.surface, borderRadius: BorderRadius.circular(20)),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 48,
+                height: 48,
+                decoration: BoxDecoration(color: _C.danger.withOpacity(0.12), shape: BoxShape.circle),
+                child: const Icon(Icons.copy_all_rounded, color: _C.danger, size: 22),
+              ),
+              const SizedBox(height: 14),
+              Text('Quitar pines duplicados',
+                  style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 16, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 6),
+              Text(
+                repetidos == 0
+                    ? 'No encontré códigos repetidos entre los ${fichas.length} pines del router. '
+                        '¿Querés que revise igual?'
+                    : 'Hay $repetidos código(s) repetido(s) en el router: se conserva uno de cada uno '
+                        'y se borran los demás. Los pines distintos NO se tocan.',
+                textAlign: TextAlign.center,
+                style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 12.5, height: 1.4),
+              ),
+              const SizedBox(height: 20),
+              Row(children: [
+                Expanded(
+                  child: TextButton(
+                    onPressed: () => Navigator.pop(dialogContext, false),
+                    style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 13)),
+                    child: Text('Cancelar',
+                        style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontWeight: FontWeight.w600)),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Container(
+                    decoration: BoxDecoration(color: _C.danger, borderRadius: BorderRadius.circular(12)),
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: () => Navigator.pop(dialogContext, true),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 13),
+                          child: Center(
+                              child: Text('Quitar', style: GoogleFonts.spaceGrotesk(color: Colors.white, fontWeight: FontWeight.w700))),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ]),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (confirmar != true || !mounted) return;
+
+    setState(() => _limpiandoDuplicados = true);
+    try {
+      final borrados = await widget.api.eliminarFichasDuplicadas();
+      await _cargarDatos();
+      _snack(
+        borrados == 0 ? 'No había pines duplicados en el router ✓' : 'Pines duplicados eliminados: $borrados',
+        borrados == 0 ? _C.success : _C.warning,
+      );
+    } catch (e) {
+      _snack('Error quitando duplicados: ${_mensajeError(e)}', _C.danger);
+    } finally {
+      if (mounted) setState(() => _limpiandoDuplicados = false);
     }
   }
 
@@ -470,7 +603,18 @@ class _FichasLocalWidgetState extends State<FichasLocalWidget> {
     });
 
     final codigosCreados = <String>[];
-    final existentes = fichas.map((f) => (f['name']?.toString() ?? '').toLowerCase()).toSet();
+    // Nombres que YA existen en el router, leídos AHORA (no del caché de la
+    // pantalla): así no se repite un pin ni con la lista vieja ni si otro
+    // teléfono está creando fichas al mismo tiempo. RouterOS permite usuarios
+    // con el mismo nombre, por eso hay que evitar el choque acá.
+    Set<String> existentes;
+    try {
+      existentes = await widget.api.nombresFichasExistentes();
+    } catch (_) {
+      existentes = fichas
+          .map((f) => (f['name']?.toString() ?? '').toLowerCase())
+          .toSet();
+    }
 
     try {
       for (int i = 0; i < cantidad; i++) {
@@ -1132,7 +1276,10 @@ class _FichasLocalWidgetState extends State<FichasLocalWidget> {
                     const Icon(Icons.info_outline_rounded, color: _C.warning, size: 16),
                     const SizedBox(width: 8),
                     Expanded(
-                      child: Text('Crea al menos un perfil antes de generar fichas',
+                      child: Text(
+                          'No hay perfiles en este router: creá uno en la '
+                          'pestaña PERFILES (arriba) y volvé acá — al crearlo '
+                          'esta lista se actualiza sola.',
                           style: GoogleFonts.spaceGrotesk(color: Colors.white, fontSize: 11.5)),
                     ),
                   ]),
@@ -1293,7 +1440,7 @@ class _FichasLocalWidgetState extends State<FichasLocalWidget> {
                 style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 10.5, height: 1.35),
               ),
               const SizedBox(height: 10),
-              Row(children: [
+              Wrap(spacing: 8, runSpacing: 8, children: [
                 // Aplica 'limit-uptime' a las fichas viejas que no lo tienen.
                 GestureDetector(
                   onTap: (_aplicandoLimite || _generando) ? null : _aplicarLimiteFichas,
@@ -1310,7 +1457,22 @@ class _FichasLocalWidgetState extends State<FichasLocalWidget> {
                           ]),
                   ),
                 ),
-                const Spacer(),
+                // Borra los pines REPETIDOS (mismo código dos veces en el router).
+                GestureDetector(
+                  onTap: (_limpiandoDuplicados || _generando) ? null : _quitarDuplicados,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                    decoration: BoxDecoration(color: _C.danger.withOpacity(0.10), borderRadius: BorderRadius.circular(10)),
+                    child: _limpiandoDuplicados
+                        ? const SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 2, color: _C.danger))
+                        : Row(mainAxisSize: MainAxisSize.min, children: [
+                            const Icon(Icons.copy_all_rounded, size: 13, color: _C.danger),
+                            const SizedBox(width: 5),
+                            Text('Quitar duplicados',
+                                style: GoogleFonts.spaceGrotesk(color: _C.danger, fontSize: 11, fontWeight: FontWeight.w700)),
+                          ]),
+                  ),
+                ),
                 if (_fichasCaducadas.isNotEmpty)
                   GestureDetector(
                     onTap: _limpiandoCaducadas ? null : () => _limpiarFichasCaducadas(),

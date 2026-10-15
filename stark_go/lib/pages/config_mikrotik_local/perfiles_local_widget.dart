@@ -332,6 +332,9 @@ class _PerfilesLocalWidgetState extends State<PerfilesLocalWidget> {
         usuariosCompartidos: usuarios,
       );
       await _cargarPerfiles();
+      // Avisa a la pestaña Fichas (el panel local mantiene las pestañas vivas):
+      // así el perfil nuevo aparece en su selector sin reiniciar la app.
+      widget.api.notificarCambio();
       _snack('Perfil "$nombre" creado en el MikroTik', _C.success);
       return true;
     } catch (e) {
@@ -409,6 +412,8 @@ class _PerfilesLocalWidgetState extends State<PerfilesLocalWidget> {
     try {
       await widget.api.borrarPerfil(id);
       await _cargarPerfiles();
+      // Que la pestaña Fichas quite ese perfil de su selector.
+      widget.api.notificarCambio();
       _snack('Perfil "$nombre" eliminado', _C.textPri);
     } catch (e) {
       _snack(_mensajeError(e), _C.danger);

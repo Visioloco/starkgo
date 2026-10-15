@@ -11,7 +11,8 @@ dejar **fija y marcada** en el router.
 
 ## 1. Cómo usarlo
 
-**Desde el menú (☰) → «IPs del MikroTik»**
+**Desde VPN · Antenas → tarjeta «IPs del MikroTik»** (antes estaba en el menú ☰;
+se movió ahí porque es parte del trabajo con el router y las antenas).
 
 1. Se abre la lista de equipos que el router tiene en el DHCP, con:
    - **IP**, **MAC**, **nombre del equipo** (`host-name`), **D** (dinámica) / **F** (fija),
@@ -47,6 +48,22 @@ por el VPS (`POST /mikrotik/lease/marcar`). Si el REST tampoco puede, el VPS
 **encola** la acción `marcarLease` y el MikroTik la aplica en el próximo ciclo
 del scheduler (1-5 min). En la app siempre te dice qué pasó.
 
+### 2.1 ¿A qué IP y por qué puerto habla el VPS? (importante)
+
+El VPS **no está en la red del usuario**, así que al router solo llega por el
+**túnel WireGuard**:
+
+| Dato | Valor | Detalle |
+|---|---|---|
+| IP | **`config_mikrotik.mikrotikTunelIp`** (`10.50.50.Y`) | El VPS la prefiere **siempre** (`ipMikrotikParaVps()`); usa `mikrotikIp` (la IP local) solo si la empresa todavía no tiene túnel |
+| Puerto | **443 primero, 80 después** | `mikrotikRest()` intenta HTTPS 443 (`www-ssl`) y, si no contesta, HTTP 80 (`www`). La guía de la app habilita **`www` (80)**, así que sin ese fallback fallaba todo |
+| Usuario/clave | `mikrotikUser` / `mikrotikPass` | Los mismos del router |
+
+> ⚠️ Con la IP local (`10.10.15.1`, `192.168.1.1`…) el VPS nunca llega y la app
+> mostraba *«No pude leer los equipos del MikroTik»* aunque el túnel estuviera
+> perfecto. Desde la v2.8 el VPS usa la IP del túnel en **todos** sus llamados
+> REST (leases, perfiles, fichas, dashboard y tracking de consumo).
+
 ---
 
 ## 3. Qué escribe exactamente en el router
@@ -72,10 +89,28 @@ ya está en la lista no la duplica.
 
 | Para… | Hace falta |
 |---|---|
-| Leer/marcar **por el VPS** | El router con el servicio **`www-ssl`** (o `www`) habilitado — el mismo que ya usa el *tracking de consumo* |
+| Leer/marcar **por el VPS** | El router con el servicio **`www` (80)** o **`www-ssl` (443)** habilitado, permitiendo `10.50.50.0/24` (el túnel) — el VPS prueba 443 y después 80 |
+| Leer/marcar **por el VPS** | **El túnel arriba** (`wg show wg0` con handshake en el VPS) y la IP del router en `wg1` **igual** a `config_mikrotik.mikrotikTunelIp` |
 | Leer/marcar **directo** | El panel local conectado (API `8728`, o `8729` con SSL) |
 | Escribir en el router | Que el usuario del MikroTik tenga permiso sobre `/ip/dhcp-server/lease` y `/ip/firewall/address-list` (con `admin` alcanza) |
 | Leer/marcar | La **API Key** del VPS cargada (`config_mikrotik/{uid}.vpsApiKey`) |
+
+Comandos de verificación en el **MikroTik**:
+
+```routeros
+/ip service print where name~"www"      # www (80) en disabled=no y address=10.50.50.0/24,...
+/ip firewall filter print where comment~"StarkGo"
+/ping 10.50.50.1 count=3                # el VPS (hub) tiene que responder
+```
+
+Y en el **VPS** (para ver qué IP/puerto está usando):
+
+```bash
+pm2 logs starkgo-api --lines 200 --nostream | grep -E "\[MIKROTIK\]|\[LEASES\]"
+# [MIKROTIK] 10.50.50.15:443 no respondió (…) → probando :80    ← fallback de puerto
+# [LEASES] Error leyendo leases: …                              ← el detalle del fallo
+```
+
 
 ---
 
@@ -96,7 +131,7 @@ Archivos:
 | App · router local | `stark_go/lib/services/mikrotik_local_api.dart` (`obtenerLeasesDhcp`, `marcarLeaseDhcp`) |
 | App · VPS | `stark_go/lib/services/vps_service.dart` (`obtenerLeases`, `marcarLease`) |
 | Alta de cliente | `stark_go/lib/pages/crear_usuario/crear_usuario_widget.dart` (precarga + botón) |
-| Menú | `stark_go/lib/pages/home/home_widget.dart` (entrada «IPs del MikroTik») |
+| Entrada en la app | `stark_go/lib/pages/vpn/vpn_widget.dart` (tarjeta **«IPs del MikroTik»** en *VPN · Antenas*) |
 | VPS | `functions/index.js` (`/mikrotik/leases`, `/mikrotik/lease/marcar`, acción `marcarLease`) |
 
 ---
@@ -105,7 +140,11 @@ Archivos:
 
 | Síntoma | Causa / solución |
 |---|---|
-| «No pude leer los equipos del MikroTik» | El VPS no llega al router o `www-ssl` está apagado. Probá desde el panel local (directo). El texto de error dice qué camino falló |
+| «No pude leer los equipos del MikroTik» | El VPS no llega al router. Probá desde el panel local (directo). El texto de error dice qué camino falló |
+| …y **el túnel está arriba** (WebFig entra) | El VPS hablaba con la **IP local** (`10.10.15.1`): desde la v2.8 usa la del túnel (`10.50.50.15`). Subí `functions/index.js` y `pm2 restart starkgo-api` |
+| …y el log del VPS dice `:443 no respondió … → probando :80` | Normal si tenés `www` (80) y no `www-ssl` (443). Si igual falla, revisá que `www` permita `10.50.50.0/24` |
+| `El MikroTik (10.50.50.15) respondió 401` | Usuario o clave del router mal en `config_mikrotik` (o el usuario no tiene permisos) |
+| `El MikroTik (…) respondió 404` | Ruta REST inexistente en esa versión de RouterOS, o falta el paquete hotspot |
 | La lista sale vacía | El router no tiene leases todavía (las antenas se conectan y aparecen), o estás filtrando por *Dinámicas* y son fijas |
 | «Esa IP ya está en uso» | Esa IP figura como cliente/sectorial en la app: revisá antes de usarla |
 | No queda **estática** | El usuario del MikroTik no tiene permiso para `make-static`, o el REST falló: la app igual encola el comando (revisá la cola) |

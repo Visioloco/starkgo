@@ -10,6 +10,7 @@ import 'package:http/http.dart' as http;
 
 import '../../plan_model.dart';
 import '../../services/notificaciones_service.dart';
+import '../../services/soporte_service.dart';
 import '../renovar_membresia/renovar_membresia_widget.dart';
 import 'pago_exitoso_page.dart';
 
@@ -167,6 +168,11 @@ class _PagoFallidoPageState extends State<PagoFallidoPage> with TickerProviderSt
       final rutas = switch (widget.metodo) {
         'epayco' => const ['/epayco/verificar', '/rapid/verificar'],
         'mercadoPago' => const ['/mp/verificar', '/rapid/verificar'],
+        // PayPal: endpoint propio (revisa las órdenes guardadas contra la API
+        // de PayPal) y `/rapid/verificar` como respaldo, que ahora también
+        // incluye PayPal. Antes 'paypal' caía en el `_` y sólo se probaba
+        // `/rapid/verificar`, donde PayPal no existía.
+        'paypal' => const ['/paypal/verificar', '/rapid/verificar'],
         _ => const ['/rapid/verificar'],
       };
 
@@ -432,6 +438,49 @@ class _PagoFallidoPageState extends State<PagoFallidoPage> with TickerProviderSt
                 ).animate().fadeIn(duration: 300.ms),
               ],
 
+              const SizedBox(height: 18),
+
+              // ── ¿Pagaste y no se acreditó? Escribinos por WhatsApp ──
+              //    El cliente que pagó y no se le activó la membresía tiene
+              //    acá el camino directo a soporte, con el mensaje ya escrito.
+              SizedBox(
+                width: double.infinity,
+                height: 54,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: SoporteService.whatsapp.withOpacity(0.12),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: SoporteService.whatsapp.withOpacity(0.45), width: 1.4),
+                  ),
+                  child: Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(16),
+                      onTap: _abrirSoporteWhatsApp,
+                      splashColor: Colors.white.withOpacity(0.1),
+                      child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                        const Icon(Icons.chat_rounded, color: SoporteService.whatsapp, size: 19),
+                        const SizedBox(width: 9),
+                        Flexible(
+                          child: Text(
+                            '¿Pago sin acreditar? Escribir a soporte',
+                            textAlign: TextAlign.center,
+                            style: GoogleFonts.dmSans(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ]),
+                    ),
+                  ),
+                ),
+              ).animate().fadeIn(duration: 400.ms, delay: 750.ms),
+
+              const SizedBox(height: 6),
+              Text(
+                'WhatsApp de soporte: ${SoporteService.numeroVisible}',
+                textAlign: TextAlign.center,
+                style: GoogleFonts.dmSans(color: Colors.white30, fontSize: 11),
+              ).animate().fadeIn(duration: 300.ms),
+
               const SizedBox(height: 12),
 
               TextButton(
@@ -443,6 +492,19 @@ class _PagoFallidoPageState extends State<PagoFallidoPage> with TickerProviderSt
           ),
         ),
       ]),
+    );
+  }
+
+  // ── Soporte por WhatsApp: "pagué y no se me activó" ──
+  //    Manda el mensaje ya redactado, con el correo de la cuenta y el plan
+  //    que intentó pagar, para que soporte lo ubique sin preguntar nada.
+  Future<void> _abrirSoporteWhatsApp() async {
+    await SoporteService.abrirWhatsApp(
+      context,
+      SoporteService.mensajeProblemaPago(
+        correo: FirebaseAuth.instance.currentUser?.email,
+        plan: widget.plan.duracion,
+      ),
     );
   }
 

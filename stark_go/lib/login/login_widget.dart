@@ -6,7 +6,7 @@ import '/auth/firebase_auth/auth_util.dart';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/index.dart';
 import '/services/dispositivo_service.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
+import '/services/perfil_usuario_service.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -203,15 +203,17 @@ class _LoginWidgetState extends State<LoginWidget> with SingleTickerProviderStat
           statusBarIconBrightness: Brightness.dark,
           statusBarBrightness: Brightness.light,
         ));
-        // LÍMITE DE TELÉFONOS (2 por cuenta): si no hay lugar, va a la
-        // pantalla donde puede liberar uno.
-        final disp = await DispositivoService.verificarYRegistrar();
+        // Igual que con Google: el documento `user/{uid}` que crea
+        // `maybeCreateUser()` viene incompleto (sin nombre/apellido/activo/
+        // rol/planMembresia/fechaVencimiento). Aquí se completa SIEMPRE y,
+        // si la misma persona pagó antes con este mismo correo, se hereda
+        // esa membresía. Antes sólo se llenaba en el registro manual.
+        final perfil = await PerfilUsuarioService.asegurarPerfil(
+          uid: user.uid,
+          email: user.email ?? '',
+        );
         if (!mounted) return;
-        if (disp.permitido) {
-          context.goNamedAuth(HomeWidget.routeName, context.mounted);
-        } else {
-          context.goNamed(DispositivoBloqueadoWidget.routeName);
-        }
+        await _irSegunPerfil(perfil);
       }
     } catch (e) {
       _showError('Correo o contraseña incorrectos');
@@ -235,98 +237,70 @@ class _LoginWidgetState extends State<LoginWidget> with SingleTickerProviderStat
         statusBarBrightness: Brightness.light,
       ));
 
-      // Verificar si el usuario ya existe en Firestore
-      final uid = user.uid;
-      final email = user.email ?? '';
-      var doc = await FirebaseFirestore.instance.collection('user').doc(uid).get();
+      // ════════════════════════════════════════════════════════════
+      //  PERFIL EN FIRESTORE + MEMBRESÍA
+      //
+      //  OJO: `authManager.signInWithGoogle()` ya creó `user/{uid}` con
+      //  `maybeCreateUser()` (sólo uid · email · display_name · photo_url ·
+      //  created_time · phone_number). Por eso el documento SIEMPRE existía
+      //  y las ramas `if (!doc.exists)` que había aquí NUNCA se ejecutaban:
+      //  las cuentas de Google quedaban sin
+      //  nombre/apellido/activo/rol/planMembresia/fechaVencimiento y había
+      //  que crearlos A MANO en Firebase para poder activar la membresía.
+      //
+      //  `asegurarPerfil()` completa SIEMPRE los campos que falten (con
+      //  `merge`, sin pisar nada) y hereda la membresía vigente si la misma
+      //  persona ya había pagado con otra cuenta del mismo correo.
+      // ════════════════════════════════════════════════════════════
+      final perfil = await PerfilUsuarioService.asegurarPerfil(
+        uid: user.uid,
+        email: user.email ?? '',
+        displayName: user.displayName,
+        // En FlutterFlow el getter se llama `photoUrl` (no `photoURL`).
+        photoUrl: user.photoUrl,
+      );
+      if (!mounted) return;
 
-      // ── Si no existe con el uid de Google, buscar por email ──
-      // Esto ocurre cuando la cuenta fue creada con email/contraseña
-      // y luego se intenta entrar con Google (que genera un uid distinto).
-      if (!doc.exists && email.isNotEmpty) {
-        final query = await FirebaseFirestore.instance.collection('user').where('email', isEqualTo: email).limit(1).get();
-
-        if (query.docs.isNotEmpty) {
-          final existingDoc = query.docs.first;
-          final existingUid = existingDoc.id;
-
-          // Vincular la cuenta existente al nuevo uid de Google
-          // (copiar el documento al nuevo uid y eliminar el antiguo)
-          final existingData = existingDoc.data();
-          await FirebaseFirestore.instance.collection('user').doc(uid).set({
-            ...existingData,
-            'uid': uid,
-            'email': email,
-          }, SetOptions(merge: true));
-
-          // Eliminar el documento antiguo para evitar duplicados
-          if (existingUid != uid) {
-            await FirebaseFirestore.instance.collection('user').doc(existingUid).delete();
-          }
-
-          // Recargar el documento con el nuevo uid
-          doc = await FirebaseFirestore.instance.collection('user').doc(uid).get();
-        }
-      }
-
-      if (!doc.exists) {
-        // Usuario nuevo → crear documento y enviar a elegir membresía
-        final partesNombre = (user.displayName ?? '').trim().split(' ');
-        final nombre = partesNombre.isNotEmpty ? partesNombre.first : '';
-        final apellido = partesNombre.length > 1 ? partesNombre.sublist(1).join(' ') : '';
-
-        await FirebaseFirestore.instance.collection('user').doc(uid).set({
-          'uid': uid,
-          'email': email,
-          'nombre': nombre,
-          'apellido': apellido,
-          'telefono': '',
-          'activo': false,
-          'rol': 'operador',
-          'planMembresia': '',
-          'mesesMembresia': 0,
-          'fechaVencimiento': Timestamp.fromDate(
-            DateTime.now().subtract(const Duration(days: 1)),
-          ),
-          'created_time': FieldValue.serverTimestamp(),
-        }, SetOptions(merge: true));
-
-        if (mounted) {
-          context.pushNamed(ActivarMembresiaWidget.routeName);
-        }
-        return;
-      }
-
-      // Usuario existente → verificar membresía
-      final data = doc.data()!;
-
-      final ts = data['fechaVencimiento'] as Timestamp?;
-      final activo = data['activo'] ?? false;
-
-      if (ts != null && DateTime.now().isAfter(ts.toDate())) {
-        // Membresía vencida → renovar
-        if (mounted) {
-          context.goNamed(RenovarMembresiaWidget.routeName);
-        }
-      } else if (activo == true) {
-        // Membresía activa → Home (respetando el límite de 2 teléfonos).
-        final disp = await DispositivoService.verificarYRegistrar();
-        if (!mounted) return;
-        if (disp.permitido) {
-          context.goNamedAuth(HomeWidget.routeName, context.mounted);
-        } else {
-          context.goNamed(DispositivoBloqueadoWidget.routeName);
-        }
-      } else {
-        // Sin membresía activa → elegir membresía
-        if (mounted) {
-          context.pushNamed(ActivarMembresiaWidget.routeName);
-        }
-      }
+      await _irSegunPerfil(perfil);
     } catch (e) {
       if (mounted) _showError('No se pudo iniciar sesión con Google');
     } finally {
       if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  // ══════════════════════════════════════════════════════════════
+  //  Lleva al usuario a la pantalla que le toca según su perfil:
+  //    · vencida      → Renovar membresía
+  //    · sin plan     → Activar membresía
+  //    · inactiva     → Activar membresía
+  //    · activa       → Home (respetando el LÍMITE DE 2 TELÉFONOS)
+  //
+  //  Si el perfil no se pudo leer en Firestore (sin red), va al Home: ahí
+  //  se vuelve a validar la membresía, así no se le niega el acceso a un
+  //  usuario que SÍ pagó sólo porque falló una lectura.
+  // ══════════════════════════════════════════════════════════════
+  Future<void> _irSegunPerfil(Map<String, dynamic> perfil) async {
+    if (!mounted) return;
+    final estado = PerfilUsuarioService.estadoDe(perfil);
+
+    if (estado == EstadoMembresia.vencida) {
+      context.goNamed(RenovarMembresiaWidget.routeName);
+      return;
+    }
+    if (estado == EstadoMembresia.inactiva ||
+        (estado == EstadoMembresia.sinPlan && perfil.isNotEmpty)) {
+      context.pushNamed(ActivarMembresiaWidget.routeName);
+      return;
+    }
+
+    // Membresía activa (o perfil desconocido) → Home.
+    final disp = await DispositivoService.verificarYRegistrar();
+    if (!mounted) return;
+    if (disp.permitido) {
+      context.goNamedAuth(HomeWidget.routeName, context.mounted);
+    } else {
+      context.goNamed(DispositivoBloqueadoWidget.routeName);
     }
   }
 

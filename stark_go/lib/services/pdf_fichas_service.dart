@@ -17,6 +17,18 @@ const int kMaxVouchersPorLote = 1000;
 /// reparte en varios PDFs de 100 fichas.
 const int kMaxVouchersPorPdf = 100;
 
+// ── Distribución del PDF: 40 fichas por hoja A4 ────────────────────────────
+// El PDF arma una grilla de [kFichasPorFila] columnas × [kFilasPorHoja] filas
+// = **40 pines por hoja** (para imprimir y cortar). Un bloque de 100 fichas
+// ocupa 3 hojas (40 + 40 + 20).
+const int kFichasPorFila = 5;
+const int kFilasPorHoja = 8;
+const int kFichasPorHoja = kFichasPorFila * kFilasPorHoja; // = 40
+
+/// Alto de cada ficha y separación entre filas/columnas (en puntos PDF).
+const double kAltoFichaPdf = 80;
+const double kSeparacionFichasPdf = 5;
+
 /// Reparte [items] en bloques de [tamano] elementos (el último bloque puede
 /// quedar más corto). Sirve para partir un lote grande de vouchers en varios
 /// PDFs. Lanza [ArgumentError] si [tamano] es <= 0.
@@ -215,30 +227,33 @@ class FichasPdfBuilder {
       return '${p(d.day)} ${meses[d.month - 1]} ${d.year} · ${p(d.hour)}:${p(d.minute)}';
     }
 
-    pw.Widget encabezado() {
+    /// Encabezado de cada hoja (compacto, para no robarle lugar a las fichas).
+    pw.Widget encabezadoHoja(int pagina, int totalPaginas, int enEstaHoja) {
       return pw.Container(
-        padding: const pw.EdgeInsets.only(bottom: 10),
+        padding: const pw.EdgeInsets.only(bottom: 5),
         decoration: const pw.BoxDecoration(
           border: pw.Border(bottom: pw.BorderSide(color: grisBorde, width: 1)),
         ),
         child: pw.Row(
           mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-          crossAxisAlignment: pw.CrossAxisAlignment.center,
+          crossAxisAlignment: pw.CrossAxisAlignment.end,
           children: [
             pw.Column(
               crossAxisAlignment: pw.CrossAxisAlignment.start,
               children: [
-                pw.Text(empresa, style: pw.TextStyle(font: fuenteTitulo, fontSize: 14, color: oscuro)),
-                pw.SizedBox(height: 2),
-                pw.Text('Fichas de acceso WiFi', style: pw.TextStyle(font: fuenteTexto, fontSize: 9, color: grisTexto)),
+                pw.Text(empresa, style: pw.TextStyle(font: fuenteTitulo, fontSize: 12, color: oscuro)),
+                pw.SizedBox(height: 1),
+                pw.Text('Fichas de acceso WiFi · $enEstaHoja por hoja',
+                    style: pw.TextStyle(font: fuenteTexto, fontSize: 7.5, color: grisTexto)),
               ],
             ),
             pw.Column(
               crossAxisAlignment: pw.CrossAxisAlignment.end,
               children: [
-                pw.Text('Perfil: $perfil', style: pw.TextStyle(font: fuenteTitulo, fontSize: 9, color: azul)),
-                pw.SizedBox(height: 2),
-                pw.Text(fechaLegible(fecha), style: pw.TextStyle(font: fuenteTexto, fontSize: 8, color: grisTexto)),
+                pw.Text('Perfil: $perfil', style: pw.TextStyle(font: fuenteTitulo, fontSize: 8.5, color: azul)),
+                pw.SizedBox(height: 1),
+                pw.Text('${fechaLegible(fecha)} · ${fichas.length} ficha(s)',
+                    style: pw.TextStyle(font: fuenteTexto, fontSize: 7.5, color: grisTexto)),
               ],
             ),
           ],
@@ -246,75 +261,104 @@ class FichasPdfBuilder {
       );
     }
 
+    /// Ficha individual: entra 40 veces por hoja (5 columnas × 8 filas).
     pw.Widget ticket(int numero, Map<String, String> ficha) {
-      return pw.Container(
-        width: 165,
-        margin: const pw.EdgeInsets.all(4),
-        padding: const pw.EdgeInsets.all(9),
-        decoration: pw.BoxDecoration(
-          border: pw.Border.all(color: grisBorde, width: 0.9),
-          borderRadius: pw.BorderRadius.circular(7),
-        ),
-        child: pw.Column(
-          crossAxisAlignment: pw.CrossAxisAlignment.start,
-          children: [
-            pw.Row(
-              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-              children: [
-                pw.Text('WIFI', style: pw.TextStyle(font: fuenteTitulo, fontSize: 7, color: verde)),
-                pw.Text('N.º ${numero.toString().padLeft(3, '0')}',
-                    style: pw.TextStyle(font: fuenteTexto, fontSize: 6.5, color: grisTexto)),
-              ],
-            ),
-            pw.SizedBox(height: 6),
-            pw.Text('USUARIO', style: pw.TextStyle(font: fuenteTexto, fontSize: 6.5, color: grisTexto)),
-            pw.Text(ficha['usuario'] ?? '', style: pw.TextStyle(font: fuenteCodigo, fontSize: 13, color: oscuro)),
-            pw.SizedBox(height: 5),
-            pw.Text('CLAVE', style: pw.TextStyle(font: fuenteTexto, fontSize: 6.5, color: grisTexto)),
-            pw.Text(ficha['clave'] ?? '', style: pw.TextStyle(font: fuenteCodigo, fontSize: 13, color: oscuro)),
-            pw.SizedBox(height: 6),
-            pw.Container(height: 0.7, color: grisBorde),
-            pw.SizedBox(height: 4),
-            pw.Text(contacto, style: pw.TextStyle(font: fuenteTexto, fontSize: 6, color: grisTexto)),
-          ],
-        ),
-      );
-    }
-
-    documento.addPage(
-      pw.MultiPage(
-        pageFormat: PdfPageFormat.a4,
-        margin: const pw.EdgeInsets.all(28),
-        header: (context) => context.pageNumber == 1
-            ? encabezado()
-            : pw.Container(
-                padding: const pw.EdgeInsets.only(bottom: 6),
-                child: pw.Text('$empresa · Perfil: $perfil', style: pw.TextStyle(font: fuenteTexto, fontSize: 8, color: grisTexto)),
-              ),
-        footer: (context) => pw.Container(
-          alignment: pw.Alignment.centerRight,
-          margin: const pw.EdgeInsets.only(top: 6),
-          child: pw.Text('Página ${context.pageNumber} de ${context.pagesCount}',
-              style: pw.TextStyle(font: fuenteTexto, fontSize: 7, color: grisTexto)),
-        ),
-        build: (context) => [
-          pw.SizedBox(height: 10),
-          pw.Text('${fichas.length} ficha(s) generada(s)', style: pw.TextStyle(font: fuenteTitulo, fontSize: 10, color: oscuro)),
-          pw.SizedBox(height: 10),
-          pw.Wrap(
-            spacing: 6,
-            runSpacing: 6,
+      return pw.Expanded(
+        child: pw.Container(
+          height: kAltoFichaPdf,
+          padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+          decoration: pw.BoxDecoration(
+            border: pw.Border.all(color: grisBorde, width: 0.8),
+            borderRadius: pw.BorderRadius.circular(6),
+          ),
+          child: pw.Column(
+            crossAxisAlignment: pw.CrossAxisAlignment.start,
+            mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
             children: [
-              for (int i = 0; i < fichas.length; i++) ticket(i + 1, fichas[i]),
+              pw.Row(
+                mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                children: [
+                  pw.Text('WIFI', style: pw.TextStyle(font: fuenteTitulo, fontSize: 6.5, color: verde)),
+                  pw.Text('N.º ${numero.toString().padLeft(3, '0')}',
+                      style: pw.TextStyle(font: fuenteTexto, fontSize: 6, color: grisTexto)),
+                ],
+              ),
+              pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: [
+                  pw.Text('USUARIO', style: pw.TextStyle(font: fuenteTexto, fontSize: 5.5, color: grisTexto)),
+                  pw.Text(ficha['usuario'] ?? '', style: pw.TextStyle(font: fuenteCodigo, fontSize: 11, color: oscuro)),
+                ],
+              ),
+              pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: [
+                  pw.Text('CLAVE', style: pw.TextStyle(font: fuenteTexto, fontSize: 5.5, color: grisTexto)),
+                  pw.Text(ficha['clave'] ?? '', style: pw.TextStyle(font: fuenteCodigo, fontSize: 11, color: oscuro)),
+                ],
+              ),
+              pw.Text(contacto, style: pw.TextStyle(font: fuenteTexto, fontSize: 5, color: grisTexto)),
             ],
           ),
-          if (nota != null && nota.trim().isNotEmpty) ...[
-            pw.SizedBox(height: 16),
-            pw.Text('Nota: $nota', style: pw.TextStyle(font: fuenteTexto, fontSize: 8, color: grisTexto)),
+        ),
+      );
+    }
+
+    /// Una fila de la grilla: siempre [kFichasPorFila] celdas (las que sobran
+    /// quedan vacías) para que todas las fichas salgan del mismo ancho.
+    /// [desde] es el número global de la primera ficha de la fila (1-based).
+    pw.Widget filaDeFichas(List<Map<String, String>> fila, int desde) {
+      return pw.Row(
+        crossAxisAlignment: pw.CrossAxisAlignment.start,
+        children: [
+          for (int i = 0; i < kFichasPorFila; i++) ...[
+            if (i > 0) pw.SizedBox(width: kSeparacionFichasPdf),
+            if (i < fila.length)
+              ticket(desde + i, fila[i])
+            else
+              pw.Expanded(child: pw.SizedBox()),
           ],
         ],
-      ),
-    );
+      );
+    }
+
+    // ── Hojas del PDF: 40 pines por hoja (grilla de 5 × 8) ──────────────
+    // Se pagina a mano (una pw.Page por cada 40 fichas) para garantizar la
+    // grilla exacta: un bloque de 100 → 3 hojas (40 + 40 + 20).
+    final hojas = dividirEnBloques(fichas, kFichasPorHoja);
+    final totalPaginas = hojas.length;
+    for (int p = 0; p < hojas.length; p++) {
+      final grupo = hojas[p];
+      final filas = dividirEnBloques(grupo, kFichasPorFila);
+      final esUltima = p == hojas.length - 1;
+      documento.addPage(
+        pw.Page(
+          pageFormat: PdfPageFormat.a4,
+          margin: const pw.EdgeInsets.symmetric(horizontal: 24, vertical: 26),
+          build: (context) => pw.Column(
+            crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+            children: [
+              encabezadoHoja(p + 1, totalPaginas, grupo.length),
+              pw.SizedBox(height: 7),
+              for (int f = 0; f < filas.length; f++) ...[
+                if (f > 0) pw.SizedBox(height: kSeparacionFichasPdf),
+                filaDeFichas(filas[f], p * kFichasPorHoja + f * kFichasPorFila + 1),
+              ],
+              if (esUltima && nota != null && nota.trim().isNotEmpty) ...[
+                pw.SizedBox(height: 8),
+                pw.Text('Nota: $nota', style: pw.TextStyle(font: fuenteTexto, fontSize: 7.5, color: grisTexto)),
+              ],
+              pw.Spacer(),
+              pw.Align(
+                alignment: pw.Alignment.centerRight,
+                child: pw.Text('Página ${p + 1} de $totalPaginas',
+                    style: pw.TextStyle(font: fuenteTexto, fontSize: 7, color: grisTexto)),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
 
     return documento.save();
   }

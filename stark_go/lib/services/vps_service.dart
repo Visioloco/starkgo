@@ -4,6 +4,10 @@ import 'package:http/http.dart' as http;
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
+// Validación/pares de la velocidad y del nombre de la Simple Queue
+// (puro y testeado en `test/velocidad_utils_test.dart`).
+import 'package:stark_go/services/velocidad_utils.dart';
+
 // ══════════════════════════════════════════════════════════════
 //  VpsService  v2.1  — incluye soporte PPPoE
 //  Lee la configuracion desde config_mikrotik/{uid} en Firestore
@@ -93,7 +97,23 @@ class VpsService {
     required String nombre,
   }) async {
     if (_procesando) return false;
-    if (status != 'mora' && status != 'activo') return false;
+    // ── Qué hace cada estado en el MikroTik ───────────────────────────────
+    //  · 'mora'     → CORTE por mora: agrega la IP a la address-list `morosos`
+    //                 (regla firewall drop). Si el operador tiene encendido el
+    //                 "Portal de pago", además le quita el bypass del hotspot
+    //                 para que el cliente vea el portal y pueda pagar.
+    //  · 'inactivo' → SUSPENSIÓN TOTAL: corta el servicio (drop) y restaura el
+    //                 bypass del hotspot, así el cliente NO ve ni el portal de
+    //                 pago. Queda sin ninguna clase de servicio (y sin avisos:
+    //                 los recordatorios del VPS no incluyen a los inactivos).
+    //  · 'activo'   → REACTIVA: saca la IP de `morosos` (y devuelve el bypass
+    //                 del hotspot si el portal está encendido).
+    // Cualquier otro estado no toca el router.
+    if (status != 'mora' && status != 'inactivo' && status != 'activo') {
+      debugPrint('[VpsService] cambiarStatus("$status") — no toca el MikroTik: '
+          'sólo "mora"/"inactivo" suspenden y "activo" reactiva.');
+      return false;
+    }
     _procesando = true;
     try {
       final config = await obtenerConfig();
@@ -106,7 +126,9 @@ class VpsService {
         debugPrint('[VpsService] cambiarStatus — falta vpsApiKey, omitido.');
         return false;
       }
-      final bool bloquear = status == 'mora';
+      // 'mora' e 'inactivo' cortan (POST /bloquear); 'activo' reactiva.
+      final bool suspender = status == 'inactivo';
+      final bool bloquear = status == 'mora' || suspender;
 
       // Portal de pago para morosos: solo se activa si el usuario lo habilitó
       // en config_mikrotik/{uid} con portalMorosos: true. Si no está activado,
@@ -116,13 +138,28 @@ class VpsService {
 
       final Map<String, dynamic> body = {'apikey': apiKey, 'nombre': nombre};
       if (ip.isNotEmpty) body['ip'] = ip;
-      // `portal: true` hace que el VPS encole además el manejo del `ip-binding`:
-      //   · suspender con el portal activo → QUITA el bypass (la IP queda
-      //     cautiva y el cliente ve el portal de pago);
-      //   · reactivar (activo) → siempre DEVUELVE el bypass, para que el hotspot
-      //     no le intercepte la navegación. Si el hotspot no está configurado el
-      //     binding queda inerte y no molesta a nadie.
-      if (!bloquear || portalMorosos) body['portal'] = true;
+      if (suspender) {
+        // `suspender: true` → el VPS (index.js → POST /bloquear) encola el
+        // corte + `hotspot-desbloquear`: el cliente queda sin internet y SIN
+        // portal de pago. No depende de `portalMorosos`: la suspensión total
+        // es siempre total.
+        body['suspender'] = true;
+        debugPrint('[VpsService] cambiarStatus("inactivo") — SUSPENSIÓN TOTAL: '
+            'corte (drop) + bypass del hotspot restaurado (sin portal de pago).');
+      } else if (portalMorosos) {
+        // `portal: true` hace que el VPS encole además el manejo del
+        // `ip-binding` del hotspot:
+        //   · suspender (mora) → QUITA el bypass: la IP queda cautiva y el
+        //     cliente ve el portal de pago;
+        //   · reactivar (activo) → DEVUELVE el bypass para que el hotspot no le
+        //     intercepte la navegación.
+        body['portal'] = true;
+      } else {
+        // Si el portal está APAGADO, no se manda nada de hotspot: solo se agrega
+        // o se saca la IP de la address-list `morosos` (el corte real).
+        debugPrint('[VpsService] cambiarStatus("$status") — Portal de pago '
+            'apagado: solo address-list morosos (sin tocar el hotspot).');
+      }
       final bool ok = await _post(bloquear ? '/bloquear' : '/desbloquear', body);
       if (!ok) {
         debugPrint('[VpsService] ⚠️ cambiarStatus("$status") no llegó al VPS '
@@ -150,12 +187,19 @@ class VpsService {
     required String ip,
     required String velocidad,
   }) async {
-    if (ip.trim().isEmpty) {
-      debugPrint('[VpsService] clienteCreado — sin IP de antena: no se crea la Simple Queue.');
+    // Validamos ANTES de encolar: si la IP no es una IPv4 o la velocidad no
+    // está en formato RouterOS, el VPS responde 400 y el router no aplica
+    // NADA (antes se encolaba igual y la cola quedaba en 1M sin avisar).
+    final ipLimpia = ipValida(ip);
+    if (ipLimpia == null) {
+      debugPrint('[VpsService] clienteCreado — IP de antena inválida o vacía '
+          '("$ip"): no se crea la Simple Queue. Corregí "IP antena" del cliente.');
       return false;
     }
-    if (velocidad.trim().isEmpty) {
-      debugPrint('[VpsService] clienteCreado — sin velocidad: no se crea la Simple Queue.');
+    final vel = parseVelocidad(velocidad);
+    if (vel == null) {
+      debugPrint('[VpsService] clienteCreado — velocidad inválida ("$velocidad"): '
+          'no se crea la Simple Queue. Usá el formato de RouterOS (ej: 5M/10M).');
       return false;
     }
     final config = await obtenerConfig();
@@ -174,45 +218,51 @@ class VpsService {
     // `ordenVelocidad` le dice al VPS que estos valores ya vienen en el orden
     // real: así una APK vieja (que los mandaba invertidos) sigue funcionando
     // bien mientras se actualiza, y la nueva no se da vuelta.
-    final partes = velocidad.split('/');
-    final String subida = partes.isNotEmpty ? partes[0].trim() : velocidad.trim();
-    final String bajada = partes.length > 1 ? partes[1].trim() : subida;
-
-    // Ráfaga individual de la VELOCIDAD elegida para este cliente: se agrega a
-    // su Simple Queue junto al max-limit (solo si esa velocidad tiene perfil).
-    final burst = await _perfilVelocidad(velocidad);
+    // ⛔ Si la velocidad elegida tenía "ráfaga" (burst) guardada en
+    // Velocidades MikroTik, se IGNORA a propósito: RouterOS cortaba TODO el
+    // /import ("expected value of download-burst-time") y no se aplicaba nada
+    // (ni los megas, ni la lista morosos). La cola se maneja sólo con
+    // max-limit=subida/bajada.
     final body = <String, dynamic>{
       'apikey': apiKey,
       'accion': 'limitarMegas',
-      'ip': ip.trim(),
+      'ip': ipLimpia,
       'nombre': nombre,
-      'subida': subida,
-      'bajada': bajada,
+      'subida': vel.subida,
+      'bajada': vel.bajada,
       'ordenVelocidad': 'subida-bajada',
     };
-    if (burst != null) body.addAll(burst);
     final bool colaOk = await _post('/limitar', body);
     if (!colaOk) {
-      debugPrint('[VpsService] ⚠️ El VPS no aceptó la Simple Queue de $ip '
+      debugPrint('[VpsService] ⚠️ El VPS no aceptó la Simple Queue de $ipLimpia '
           '(cliente: $nombre). Revisá la API Key del VPS y la conexión.');
     } else {
-      debugPrint('[VpsService] ✅ Simple Queue encolada: $nombre → $ip ($velocidad)');
+      debugPrint('[VpsService] ✅ Simple Queue encolada: $nombre → $ipLimpia ($vel)');
     }
 
-    // Blindaje del portal (hotspot): SIEMPRE. El binding `bypassed` hace que
-    // el hotspot NO intercepte la IP del cliente. Si el hotspot está apagado
-    // el binding queda inerte; si está encendido, es imprescindible.
-    final bool blindado = await _blindar(apiKey: apiKey, nombre: nombre, ip: ip.trim());
-    if (!blindado) {
-      debugPrint('[VpsService] ⚠️ No se pudo encolar el blindaje (ip-binding bypassed) de $ip.');
+    // Blindaje del portal (hotspot): SÓLO si el "Portal de pago" está
+    // encendido en Config. MikroTik (portalMorosos).
+    // Antes se mandaba SIEMPRE: si el operador no usa hotspot (o lo tiene
+    // apagado) igual se le encolaba un `ip hotspot ip-binding`, que es un
+    // comando de más que no tiene por qué tocar su router.
+    final bool portalMorosos = (config['portalMorosos'] ?? false) == true;
+    bool blindado = true;
+    if (!portalMorosos) {
+      debugPrint('[VpsService] Portal de pago apagado (Config. MikroTik): '
+          'no se envía el blindaje del hotspot para $ipLimpia.');
+    } else {
+      blindado = await _blindar(apiKey: apiKey, nombre: nombre, ip: ipLimpia);
+      if (!blindado) {
+        debugPrint('[VpsService] ⚠️ No se pudo encolar el blindaje (ip-binding bypassed) de $ipLimpia.');
+      }
     }
 
     // 📌 Marcamos el lease DHCP de esa IP: ESTÁTICO (para que la antena
     // conserve la IP) + comentario "StarkGo <cliente>" + address-list
     // `starkgo`. Es best-effort: si falla, el cliente ya quedó igual.
-    final marcado = await marcarLease(ip: ip.trim(), nombre: nombre);
+    final marcado = await marcarLease(ip: ipLimpia, nombre: nombre);
     if (!marcado) {
-      debugPrint('[VpsService] ⚠️ No pude marcar el lease de $ip '
+      debugPrint('[VpsService] ⚠️ No pude marcar el lease de $ipLimpia '
           '(revisá que el VPS llegue al MikroTik y que www-ssl esté activo).');
     }
     return colaOk && blindado;
@@ -225,85 +275,64 @@ class VpsService {
   /// el hotspot del MikroTik NO intercepta la interfaz web del equipo (mismo
   /// mecanismo que usan los clientes al día).
   ///
-  /// Se hace SIEMPRE, tenga o no activado el portal de morosos: si el hotspot
-  /// está apagado el binding queda inerte y no molesta a nadie; si está
-  /// encendido, es imprescindible (antes sólo se creaba con portalMorosos=true
-  /// y por eso las IPs de los clientes nuevos quedaban capturadas).
+  /// ⚠️ RESPETA EL SWITCH: sólo manda el comando si el operador activó
+  /// *Portal de pago para morosos* (`config_mikrotik.portalMorosos`), igual
+  /// que el alta de clientes. Con el portal apagado NO se toca el hotspot del
+  /// router (antes se hacía "SIEMPRE", aunque el hotspot no se usara). Si lo
+  /// activa después, el **Paso 3** de *Config. MikroTik* crea el binding de
+  /// todas las IPs que ya tienen cola.
+  ///
+  /// Devuelve `true` también cuando se omite a propósito (no es un error).
   static Future<bool> blindarIpDelPortal({
     required String nombre,
     required String ip,
   }) async {
-    if (ip.trim().isEmpty || nombre.trim().isEmpty) return false;
+    final ipLimpia = ipValida(ip);
+    if (ipLimpia == null || nombre.trim().isEmpty) return false;
     final config = await obtenerConfig();
     if (config == null) return false;
     final String apiKey = (config['vpsApiKey'] ?? '').toString();
     if (apiKey.isEmpty) return false;
-    debugPrint('[VpsService] Blindando IP $ip del portal (bypassed).');
-    return _blindar(apiKey: apiKey, nombre: nombre, ip: ip.trim());
+    final bool portalMorosos = (config['portalMorosos'] ?? false) == true;
+    if (!portalMorosos) {
+      debugPrint('[VpsService] Portal de pago apagado (Config. MikroTik): '
+          'no se blinda $ipLimpia (no se toca el hotspot del router).');
+      return true;
+    }
+    debugPrint('[VpsService] Blindando IP $ipLimpia del portal (bypassed).');
+    return _blindar(apiKey: apiKey, nombre: nombre, ip: ipLimpia);
   }
 
   /// Encola el bypass del hotspot para una IP (helper interno).
   /// El VPS responde con el `ip-binding` en el próximo ciclo del scheduler.
+  ///
+  /// ⚠️ Manda `hotspot-desbloquear` y NO `/desbloquear`: el `/desbloquear`
+  /// saca la IP de la address-list `morosos` y, al crear o editar un cliente
+  /// moroso, lo dejaba navegando otra vez. Acá sólo se toca el `ip-binding`.
   static Future<bool> _blindar({
     required String apiKey,
     required String nombre,
     required String ip,
   }) async {
-    if (ip.trim().isEmpty) return false;
-    return _post('/desbloquear', {
+    final ipLimpia = ipValida(ip);
+    if (ipLimpia == null) return false;
+    return _post('/encolar', {
       'apikey': apiKey,
+      'accion': 'hotspot-desbloquear',
       'nombre': nombre,
-      'ip': ip.trim(),
-      'portal': true,
+      'ip': ipLimpia,
     });
   }
 
   // ══════════════════════════════════════════════════════════
-  //  RÁFAGA POR VELOCIDAD — perfiles guardados en "Velocidades MikroTik"
+  //  RÁFAGA (burst) — QUITADA
+  //  Antes acá se leía `velocidades/{uid}.perfiles[velocidad]` y se mandaba
+  //  burst-limit / burst-threshold / burst-time al MikroTik. ESO ROMPÍA TODO:
+  //  RouterOS cortaba el /import completo con "expected value of
+  //  download-burst-time" y no se aplicaba nada (ni los megas, ni la lista
+  //  morosos, ni los bindings).
+  //  Ahora la Simple Queue se maneja sólo con `max-limit=subida/bajada`.
   // ══════════════════════════════════════════════════════════
-  /// Busca en `velocidades/{uid}/perfiles` la ráfaga de la VELOCIDAD exacta
-  /// que se asignó al cliente. Devuelve los campos para /limitar (Simple
-  /// Queue) o null si esa velocidad no tiene ráfaga guardada.
-  static Future<Map<String, dynamic>?> _perfilVelocidad(String velocidad) async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null || uid.isEmpty || velocidad.trim().isEmpty) return null;
-    try {
-      final doc = await FirebaseFirestore.instance
-          .collection('velocidades')
-          .doc(uid)
-          .get();
-      if (!doc.exists) return null;
-      final perfiles = doc.data()?['perfiles'];
-      if (perfiles is! Map<String, dynamic>) return null;
-      final p = perfiles[velocidad];
-      if (p is! Map<String, dynamic>) return null;
-
-      String? v(Object? x) {
-        final s = (x ?? '').toString().trim();
-        return s.isEmpty ? null : s;
-      }
-
-      final bb = v(p['burstBajada']);
-      final bs = v(p['burstSubida']);
-      final ub = v(p['umbralBajada']);
-      final us = v(p['umbralSubida']);
-      final t = v(p['tiempo']);
-      if (bb == null || bs == null || ub == null || us == null || t == null) {
-        return null;
-      }
-      debugPrint('[VpsService] Ráfaga de "$velocidad": ↓$bb/↑$bs · umbral ↓$ub/↑$us · ${t}s');
-      return {
-        'burstBajada': bb,
-        'burstSubida': bs,
-        'umbralBajada': ub,
-        'umbralSubida': us,
-        'tiempo': t,
-      };
-    } catch (e) {
-      debugPrint('[VpsService] Error leyendo ráfagas: $e');
-      return null;
-    }
-  }
 
   // ══════════════════════════════════════════════════════════
   //  PPPOE CREAR
@@ -408,6 +437,34 @@ class VpsService {
       return ColaEstadoVps.fromJson(j);
     } catch (e) {
       debugPrint('[VpsService] /cola/estado no disponible: $e');
+      return null;
+    }
+  }
+
+  // ══════════════════════════════════════════════════════════
+  //  DIAGNÓSTICO DE LA COLA (qué se le manda al router)
+  //  GET /cola/diag: devuelve los comandos encolados, el texto RouterOS
+  //  EXACTO (.rsc) que el MikroTik intenta importar y el historial de
+  //  entregas/confirmaciones. Sirve para responder "¿llegó el comando?":
+  //    · enVuelo.entregas sube y nunca hay confirmación
+  //      → el /import del RouterOS está fallando en alguna línea.
+  static Future<Map<String, dynamic>?> diagnosticoCola() async {
+    final key = await obtenerApikey();
+    if (key == null) {
+      debugPrint('[VpsService] diagnosticoCola — falta la API Key.');
+      return null;
+    }
+    try {
+      final resp = await http
+          .get(Uri.parse('$_baseUrl/cola/diag?apikey=$key'))
+          .timeout(const Duration(seconds: 12));
+      if (resp.statusCode != 200) {
+        debugPrint('[VpsService] /cola/diag ${resp.statusCode}: ${resp.body}');
+        return null;
+      }
+      return jsonDecode(resp.body) as Map<String, dynamic>;
+    } catch (e) {
+      debugPrint('[VpsService] /cola/diag no disponible: $e');
       return null;
     }
   }

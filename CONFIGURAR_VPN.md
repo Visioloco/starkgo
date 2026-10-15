@@ -96,6 +96,16 @@ sola: `192.168.1.20` → `10.10.X.20` cuando usás netmap.
 - La **IP del túnel generada** (paso 1 de 3.2): el peer del VPS queda amarrado
   a esa IP.
 
+### 3.4 Qué más hay en la pantalla **VPN · Antenas**
+
+| Tarjeta | Para qué |
+|---|---|
+| Switch del túnel | Conecta/desconecta WireGuard en el teléfono |
+| **Guía de configuración** | Manual paso a paso (lo mismo que este documento) |
+| **IPs del MikroTik** | Lista los equipos/antenas que el router tiene conectados (IP/MAC, leases DHCP) y deja marcarlos como StarkGo. *Antes estaba en el menú ☰* → ver `LEASES_MIKROTIK.md` |
+| **MikroTik — WebFig** | Abre el panel del router por su **IP del túnel** (`10.50.50.Y`) |
+| **Antenas** | Lista tus antenas/sectoriales y las abre (airOS) por el túnel |
+
 ### 3.4 Crear pines/vouchers REMOTO con "Conexión Local" por el túnel
 
 **Sí, se puede**: con el túnel conectado, *Conexión Local → Fichas* crea los pines
@@ -153,8 +163,9 @@ servicio FTP está habilitado (`/ip service enable ftp`).
 
 | Endpoint | Qué hace |
 |---|---|
-| `GET /` | Salud + versión (**v2.6**) + lista `endpoints_wireguard` (sirve para verificar el despliegue) |
+| `GET /` | Salud + versión (**v2.8**) + lista `endpoints_wireguard` (sirve para verificar el despliegue) |
 | `GET /wg/info` | Public key del servidor, puerto, endpoint y pool (autocompleta la app) |
+| `GET /wg/diag` | **Diagnóstico de UNA API Key** (v2.8+): si la key es válida, si el peer del MikroTik quedó en `wg0.static.conf`/aplicado, handshake, ruta y una lista `revisar`. Ver `VPS_REVISAR_KEYS.md` |
 | `POST /wg/register` | Alta del **teléfono**: asigna la próxima IP libre del pool y la aplica |
 | `POST /wg/register-mikrotik` | Alta del **MikroTik** (peer estático): IP del túnel + subred de antenas; re-verifica la IP y devuelve `ipReasignada` |
 | `DELETE /wg/peers/:publicKey` | Baja del peer (solo el dueño) |
@@ -171,8 +182,9 @@ servicio FTP está habilitado (`/ip service enable ftp`).
 
 ```bash
 curl -s http://5.161.88.42:3000/
-# ✅ Esperado: {"status":"StarkGo API v2.6","endpoints_wireguard":[...],"colas_activas":{...}}
+# ✅ Esperado: {"status":"StarkGo API v2.8","endpoints_wireguard":["/wg/info","/wg/diag",...],"colas_activas":{...}}
 # ❌ Si dice "v2.5" o NO aparece endpoints_wireguard → falta subir index.js
+# ❌ Si aparece endpoints_wireguard pero NO "/wg/diag" → es v2.7 o anterior (ver VPS_REVISAR_KEYS.md §8)
 
 curl -s -o /dev/null -w "%{http_code}\n" -X POST \
   http://5.161.88.42:3000/wg/register-mikrotik -H "Content-Type: application/json" -d '{}'
@@ -186,9 +198,17 @@ VPS **no encuentra** la clave en su cache, **refresca al instante** (máx. 1
 refresco cada 10 s): antes podía tardar hasta 5 minutos y la app mostraba
 *"No autorizado"* justo después de generar/rotar la API Key.
 
+> 🔑 **¿Cómo reviso las API Keys y el estado del túnel en el VPS?** Está todo en
+> `VPS_REVISAR_KEYS.md`: `curl /wg/diag?apikey=…` (un solo JSON con key válida,
+> peer, handshake y ruta), la lista completa de keys leída desde el VPS con el
+> service account, `wg show`, rutas y tabla de diagnóstico.
+
 ---
 
 ## 6. El MikroTik (interfaz `wg1`)
+
+> 🛠️ **Comandos listos para pegar (revisión, WebFig/`www`, firewall, rutas y
+> pruebas): `MIKROTIK_COMANDOS_TUNEL.md`.**
 
 ### 6.1 En Winbox
 1. **WireGuard → +** → nombre `wg1`, `listen-port 13231` (el router inicia la
@@ -211,10 +231,14 @@ refresco cada 10 s): antes podía tardar hasta 5 minutos y la app mostraba
 ### 6.2 En modo netmap (una sola regla)
 ```routeros
 /ip firewall nat add chain=dstnat in-interface=wg1 \
-  dst-address=10.10.X.1-10.10.X.254 action=netmap \
-  to-addresses=192.168.1.1-192.168.1.254 place-before=0 \
+  dst-address=10.10.X.0-10.10.X.255 action=netmap \
+  to-addresses=192.168.1.0-192.168.1.255 place-before=0 \
   comment="StarkGo netmap"
 ```
+> ⚠️ **Tiene que ser la RED COMPLETA** (`.0`–`.255`): si ponés el rango de hosts
+> (`.1`–`.254`) RouterOS v7 responde
+> *`failure: netmap action requires to-address be whole network`*.
+> La app genera el comando ya con el rango completo.
 > La app te da este comando **ya completado** con tus datos (tarjeta *Tu red
 > local* → *Uso NAT (netmap)*). Se pega **una sola vez**.
 > Con eso `10.10.X.20` llega al equipo que está en `192.168.1.20`, en **todos
@@ -230,6 +254,17 @@ refresco cada 10 s): antes podía tardar hasta 5 minutos y la app mostraba
 | `ipatn` (colas de velocidad) | Sin cambios | Sin cambios (sigue siendo la IP real) |
 | IP del MikroTik en la app | La real | La virtual (`10.10.X.1`, se autocompleta) |
 | Cómo se abre una antena en la app | `192.168.1.20` | `192.168.1.20 → 10.10.X.20` |
+
+> 🧭 **El panel del router se abre siempre por su IP del túnel** (`10.50.50.Y`):
+> la tarjeta *MikroTik — WebFig* de **VPN · Antenas** usa esa dirección, que
+> responde en los dos modos porque está en los AllowedIPs del teléfono. La IP
+> real (o virtual) se sigue guardando en `config_mikrotik.mikrotikIp`.
+>
+> ⚠️ **Sin netmap tu red local tiene que ser la MISMA subred del túnel**: si tu
+> red es `10.10.15.0/24` y el VPS te asignó `10.10.16.0/24`, el teléfono sólo
+> enruta el hub + `10.10.16.0/24` y **nada de tu red responde** (ni las antenas
+> ni el panel en `10.10.15.1`). La app te lo avisa con un recuadro amarillo en
+> la tarjeta del MikroTik.
 
 ---
 
@@ -264,7 +299,15 @@ debajo del botón, además del aviso emergente:
 | `Esa PublicKey ya está registrada como peer dinámico` | Esa clave se usó como teléfono | Usar la Public Key de `wg1` del router |
 | `No se pudo contactar al VPS (…)` | Sin internet / VPS caído / puerto 3000 cerrado | Revisar conexión y que el servicio Node esté arriba |
 
-### 8.2 Si la antena no abre
+### 8.2 Si la antena no abre (o no entra al MikroTik)
+0. **¿Tu red local es la misma subred del túnel?** Sin netmap, `subredLocal` y
+   `vpn_config.redAntenas` tienen que ser la misma red (ej. ambas
+   `10.10.15.0/24`). Si tu red es `10.10.15.0/24` y el VPS te dio
+   `10.10.16.0/24`, el teléfono sólo enruta el hub + `10.10.16.0/24`: nada de tu
+   red responde (ni las antenas ni el panel en `10.10.15.1`). Escribí la red
+   correcta y **volvé a registrar**, o activá **netmap** si esa red ya está
+   tomada por otra empresa. El panel del router igual entra por su **IP del
+   túnel** (`10.50.50.Y`).
 1. ¿El switch del túnel dice **Conectado**? (si no, activalo)
 2. ¿La antena figura como *activo/en_linea* y sin el badge **"fuera de rango"**?
 3. ¿Registraste el peer del MikroTik (chip verde)? → `wg show wg0` en el VPS
@@ -273,6 +316,10 @@ debajo del botón, además del aviso emergente:
 5. ¿El firewall del MikroTik deja pasar `in-interface=wg1`?
 
 ### 8.3 Comandos útiles en el MikroTik
+> 🛠️ **Atajo:** los comandos de revisión, WebFig (`www`), firewall, rutas y
+> pruebas están listos para pegar (con los valores completados) en
+> **`MIKROTIK_COMANDOS_TUNEL.md`**. Abajo, la versión corta.
+
 ```routeros
 /interface wireguard print
 /interface wireguard peers print        # tu peer hacia el VPS (handshake)

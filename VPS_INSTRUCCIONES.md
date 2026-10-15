@@ -142,12 +142,25 @@ En **Conexión Local → Fichas** la cantidad ya no es un contador de 20:
 |---|---|
 | Máximo de fichas por lote | **1000** |
 | Fichas por CADA archivo PDF | **100** (un lote de 1000 genera 10 PDFs) |
+| **Fichas por HOJA del PDF** | **40** (grilla de 5 columnas × 8 filas) → un PDF de 100 sale en **3 hojas** (40 + 40 + 20) |
 | Atajos de cantidad en la pantalla | 10 / 50 / 100 / 500 / Máx 1000 (o se escribe el número) |
 | Progreso visible | "Creando 345 de 1000…" |
 | Si el router falla a mitad | las fichas ya creadas se guardan igual en PDF |
 
 Todo lo que se crea queda listado en **"PDFs generados"** (ver, descargar, compartir,
 borrar individual o en lote).
+
+#### Pines duplicados: no se repiten (y se pueden limpiar)
+
+| Cuándo | Qué hace la app |
+|---|---|
+| Al crear en el **panel local** | Antes de generar vuelve a leer los usuarios del router y sortea cada código contra esa lista: no repite un pin ni con la lista vieja ni si otro teléfono está creando a la vez |
+| Al crear **por el VPS** | El VPS lee los usuarios del router **+** las fichas guardadas en Firestore y genera códigos nuevos contra ese set (`generarCodigoFichaUnico`) |
+| Si ya quedaron duplicados | **Conexión Local → Fichas → "Quitar duplicados"**: deja **un** pin por código y borra el resto (avisa cuántos borró) |
+
+> ⚠️ RouterOS **permite** dos usuarios de hotspot con el mismo nombre (no da error),
+> por eso el control se hace del lado de la app/servidor antes de crear.
+
 
 ---
 
@@ -284,3 +297,32 @@ API Key).
 > campo y el VPS respeta su orden invertido. En los dos casos la Simple Queue
 > queda con `max-limit = subida/bajada` correcto, así que **a nadie se le dan
 > vuelta los megas** mientras actualizás los teléfonos.
+
+---
+
+## 6. Administración de operadores (renovar por plan y borrar cuenta)
+
+Dos acciones nuevas del **dueño** en la pantalla **Lista operadores**
+(Home → Administración → Lista operadores):
+
+| Acción | ¿Necesita subir `index.js` al VPS? |
+|---|---|
+| **Renovar membresía** (selector de plan: App completa / Solo Vouchers) | ❌ No: es una escritura directa a `user/{uid}` en Firestore |
+| **Eliminar operador** (borra Firestore + portal del VPS + cuenta de Firebase Authentication) | ✅ **Sí**: usa `POST /admin/eliminar-operador`, que sólo existe en el `index.js` nuevo |
+
+```bash
+# Subir el index.js nuevo y reiniciar el API
+scp functions/index.js root@5.161.88.42:/root/starkgo/functions/index.js
+cd /root/starkgo/functions && npm install && pm2 restart starkgo-api
+
+# El VPS publica en / los endpoints que tiene cargados:
+curl -s http://5.161.88.42:3000/ | grep -o 'endpoints_admin'           # debe aparecer
+curl -s http://5.161.88.42:3000/ | grep -o '/admin/eliminar-operador'  # debe aparecer
+```
+
+> 🕓 Mientras `endpoints_admin` **no** aparezca en `/`, el VPS sigue con el
+> `index.js` viejo (todavía no se subió) y el botón **Eliminar** devuelve 404.
+
+📄 Detalle completo (qué borra, qué conserva, validaciones, errores y pruebas
+manuales): **`ADMIN_OPERADORES.md`**.
+

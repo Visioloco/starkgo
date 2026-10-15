@@ -219,8 +219,8 @@ class AntenasService {
   /// La regla del MikroTik que lo hace real:
   /// ```routeros
   /// /ip firewall nat add chain=dstnat in-interface=wg1 \
-  ///   dst-address=10.10.15.1-10.10.15.254 action=netmap \
-  ///   to-addresses=192.168.1.1-192.168.1.254 place-before=0
+  ///   dst-address=10.10.15.0-10.10.15.255 action=netmap \
+  ///   to-addresses=192.168.1.0-192.168.1.255 place-before=0
   /// ```
   static String ipVirtual(String ipReal, String redTunel) {
     final o = ipReal.trim().split('.');
@@ -233,6 +233,10 @@ class AntenasService {
 
   /// Comando RouterOS listo para pegar en el MikroTik cuando se usa netmap.
   /// Mapea 1:1 la subred del túnel con tu red local (misma última octeta).
+  ///
+  /// ⚠️ RouterOS exige que `to-addresses` sea la **red completa** (`.0`–`.255`):
+  /// con el rango de hosts (`.1`–`.254`) devuelve
+  /// *"failure: netmap action requires to-address be whole network"*.
   static String comandoNetmap({
     required String redTunel,
     required String redLocal,
@@ -244,8 +248,8 @@ class AntenasService {
     final tBase = '${t[0]}.${t[1]}.${t[2]}';
     final lBase = '${l[0]}.${l[1]}.${l[2]}';
     return '/ip firewall nat add chain=dstnat in-interface=$interfaz '
-        'dst-address=$tBase.1-$tBase.254 action=netmap '
-        'to-addresses=$lBase.1-$lBase.254 place-before=0 '
+        'dst-address=$tBase.0-$tBase.255 action=netmap '
+        'to-addresses=$lBase.0-$lBase.255 place-before=0 '
         'comment="StarkGo netmap"';
   }
 

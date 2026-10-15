@@ -276,8 +276,10 @@ class _MikrotikWebViewPageState extends State<MikrotikWebViewPage> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  'Verificá que el MikroTik esté encendido y que la VPN tenga '
-                  'acceso a ${widget.ip}.',
+                  'Verificá que el MikroTik esté encendido, que su firewall '
+                  'acepte "in-interface=wg1" y que la IP sea la del router por el '
+                  'túnel (10.50.50.Y), no la de su red local (ej. 10.10.15.1). '
+                  'IP usada: ${widget.ip}.',
                   textAlign: TextAlign.center,
                   style: GoogleFonts.dmSans(
                       color: Colors.white54, fontSize: 12, height: 1.4),
