@@ -8,6 +8,8 @@ import 'config_mikro_tik_model.dart';
 import '/flutter_flow/flutter_flow_util.dart';
 import '/services/vps_service.dart';
 import '/services/antenas_service.dart';
+// API Key del VPS: una sola por cuenta (uid), fija para siempre.
+import '/services/api_key_service.dart';
 import '../config_perfiles/config_perfiles_widget.dart';
 import '../vpn/config_vpn_widget.dart';
 // ✅ NUEVO — acceso directo desde Config. MikroTik a TODO lo que antes estaba
@@ -339,6 +341,13 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
   /// lo que ya está guardado a nombre del usuario.
   bool _configCargada = false;
 
+  /// API Key del VPS **fija** de la cuenta (`config_mikrotik/{uid}.vpsApiKey`).
+  ///
+  /// Se genera una sola vez (derivada del uid) y no se vuelve a tocar: es la
+  /// clave del usuario autenticado para siempre, así el VPS nunca acumula
+  /// varias claves del mismo operador. Solo se puede copiar.
+  String _apiKeyFija = '';
+
   // ── PUESTA EN MARCHA (todo en una sola pantalla) ───────────────────────
   // Cada paso del resumen apunta a su tarjeta dentro de ESTA pantalla.
   final Map<String, GlobalKey> _seccionKey = {
@@ -502,10 +511,42 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
     );
   }
 
-  String _generarApiKey(String uid) {
-    final parte = uid.substring(0, 8);
-    final ts = DateTime.now().millisecondsSinceEpoch.toString().substring(7);
-    return 'sg_${parte}_$ts';
+  /// Genera la API Key **de la cuenta** a partir del uid.
+  ///
+  /// Es determinística (mismo uid → misma clave), así que no se ocupan
+  /// claves distintas cada vez que se abre la pantalla. Ver
+  /// `ApiKeyService.claveParaUid`.
+  String _generarApiKey(String uid) => ApiKeyService.claveParaUid(uid);
+
+  /// Fija la API Key del usuario autenticado: la toma de `vpsApiKey` si ya
+  /// existe y, si es la primera vez, la crea y la guarda en el acto.
+  ///
+  /// Nunca cambia una clave ya guardada (ahí está el arreglo: antes cada
+  /// carga generaba una clave nueva y el VPS acumulaba una por visita).
+  Future<String> _fijarApiKey(String uid) async {
+    if (_apiKeyFija.isNotEmpty) {
+      _model.vpsApiKeyController!.text = _apiKeyFija;
+      return _apiKeyFija;
+    }
+    final clave = _generarApiKey(uid);
+    _apiKeyFija = clave;
+    _model.vpsApiKeyController!.text = clave;
+    if (clave.isEmpty) return '';
+    // Se persiste YA: queda amarrada al uid aunque el usuario nunca toque
+    // Guardar (y así el VPS la reconoce en la primera llamada).
+    try {
+      await FirebaseFirestore.instance.collection(_col).doc(uid).set({
+        'propietarioUid': uid,
+        'vpsApiKey': clave,
+        'apikeyCreadaEn': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+      debugPrint('[StarkGo] API Key fija creada para uid=$uid');
+    } catch (e) {
+      // Sin conexión: la clave igual es la misma la próxima vez (derivada
+      // del uid), se volverá a intentar guardar en otra visita.
+      debugPrint('[StarkGo] No se pudo guardar la API Key: $e');
+    }
+    return clave;
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -632,7 +673,16 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
       final doc = await FirebaseFirestore.instance.collection(_col).doc(_uid).get();
       if (doc.exists && mounted) {
         final d = doc.data()!;
-        _model.vpsApiKeyController!.text = d['vpsApiKey'] ?? _generarApiKey(_uid!);
+        // ── API Key: la guardada manda SIEMPRE ──────────────────────────
+        // Si ya existe, se usa tal cual (nunca se regenera ni se cambia).
+        // Si el doc existe pero no tenía clave, se crea una sola vez.
+        final claveGuardada = (d['vpsApiKey'] ?? '').toString().trim();
+        if (claveGuardada.isNotEmpty) {
+          _apiKeyFija = claveGuardada;
+          _model.vpsApiKeyController!.text = claveGuardada;
+        } else {
+          await _fijarApiKey(_uid!);
+        }
         _model.mikrotikIpController!.text = d['mikrotikIp'] ?? '';
         _model.mikrotikUserController!.text = d['mikrotikUser'] ?? '';
         _model.mikrotikPassController!.text = d['mikrotikPass'] ?? '';
@@ -646,7 +696,8 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
         setState(() => _model.schedulerMinutos = d['schedulerMinutos'] as int?);
         _model.scriptVisible = d['scriptGenerado'] == true;
       } else {
-        _model.vpsApiKeyController!.text = _generarApiKey(_uid!);
+        // Primera vez de la cuenta: la clave nace acá y queda guardada.
+        await _fijarApiKey(_uid!);
       }
       // Lectura OK (exista o no el doc): ya es seguro guardar.
       _configCargada = true;
@@ -672,9 +723,14 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
     try {
       // Todo se guarda en `config_mikrotik/{uid}`: la config SIEMPRE es de la
       // cuenta autenticada, y al cerrar/abrir sesión vuelve tal cual.
+      // La API Key es la de la cuenta y NO se regenera: si por algún motivo
+      // `_apiKeyFija` todavía está vacía, se deriva del uid ahora mismo.
+      final apiKey = _apiKeyFija.isNotEmpty
+          ? _apiKeyFija
+          : _generarApiKey(uid);
       final datos = <String, dynamic>{
         'propietarioUid': uid,
-        'vpsApiKey': _model.vpsApiKeyController!.text.trim(),
+        'vpsApiKey': apiKey,
         'mikrotikIp': _model.mikrotikIpController!.text.trim(),
         'mikrotikUser': _model.mikrotikUserController!.text.trim(),
         'mikrotikPass': _model.mikrotikPassController!.text.trim(),
@@ -2149,11 +2205,21 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
           const SizedBox(width: 10),
           Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text('API KEY',
+            Text('API KEY · FIJA DE TU CUENTA',
                 style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 10, fontWeight: FontWeight.w600, letterSpacing: 0.3)),
             const SizedBox(height: 2),
-            Text(_model.vpsApiKeyController?.text ?? '...',
-                style: GoogleFonts.sourceCodePro(color: _C.purple, fontSize: 13, fontWeight: FontWeight.w600)),
+            Row(children: [
+              Icon(Icons.lock_rounded, color: _C.purple.withOpacity(0.8), size: 12),
+              const SizedBox(width: 4),
+              Flexible(
+                child: Text(_model.vpsApiKeyController?.text ?? '...',
+                    overflow: TextOverflow.ellipsis,
+                    style: GoogleFonts.sourceCodePro(color: _C.purple, fontSize: 13, fontWeight: FontWeight.w600)),
+              ),
+            ]),
+            const SizedBox(height: 2),
+            Text('Se crea una sola vez y no se puede regenerar',
+                style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 9.5)),
           ])),
           GestureDetector(
             onTap: () {
@@ -2186,7 +2252,9 @@ class _ConfigMikroTikWidgetState extends State<ConfigMikroTikWidget> {
           Icon(Icons.info_outline_rounded, color: _C.purple, size: 16),
           const SizedBox(width: 10),
           Expanded(
-              child: Text('Esta clave identifica tu router. Se genera automaticamente y va dentro del source del script.',
+              child: Text('Esta clave identifica tu cuenta (no tu router). Se crea UNA sola vez '
+                  'a partir de tu usuario, queda fija para siempre y va dentro del source '
+                  'del script. No se puede regenerar ni editar: solo copiar.',
                   style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 11))),
         ]),
       );

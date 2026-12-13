@@ -14,9 +14,11 @@ import 'backend/firebase/firebase_config.dart';
 import 'flutter_flow/flutter_flow_util.dart';
 import 'flutter_flow/internationalization.dart';
 import 'services/notificaciones_service.dart';
+import 'services/push_service.dart';
 import 'services/vpn_controller.dart';
 import 'services/vpn_foreground.dart';
 import 'pages/vpn/vpn_widget.dart';
+import 'pages/vpn/panel_mikrotik_page.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -129,6 +131,15 @@ class _MyAppState extends State<MyApp> {
         // Sin canal nativo (iOS/web): no pasa nada.
       },
     );
+    // Avisos del monitor del VPS (FCM): registra el token del teléfono para que
+    // el servidor pueda avisar con la app cerrada, y abre el panel del MikroTik
+    // cuando el operador toca la notificación (`data.pagina = panelMikrotik`).
+    PushService.instance.onAbrir = (pagina) {
+      if (pagina != 'panelMikrotik') return;
+      _abrirPanelMikrotik();
+    };
+    PushService.instance.iniciar();
+
     userStream = starkGoFirebaseUserStream()
       ..listen((user) {
         _appStateNotifier.update(user);
@@ -140,10 +151,33 @@ class _MyAppState extends State<MyApp> {
     );
   }
 
+  /// Abre el panel del MikroTik que pidió el aviso del VPS.
+  ///
+  /// El panel NO es una ruta de GoRouter (la tarjeta de la página VPN lo abre
+  /// con `MaterialPageRoute`), así que se empuja igual sobre el navegador raíz:
+  /// así funciona también cuando la app estaba cerrada y el aviso la despertó.
+  ///
+  /// Si todavía no hay sesión (avisos viejos) o el navegador no existe aún
+  /// (toque durante el arranque) no se fuerza nada: el operador entra desde el
+  /// menú VPN. El reintento se corta a los ~60 frames (≈1 s).
+  void _abrirPanelMikrotik([int intento = 0]) {
+    if (currentUser == null) return;
+    final nav = appNavigatorKey.currentState;
+    if (nav == null) {
+      if (intento >= 60) return;
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _abrirPanelMikrotik(intento + 1),
+      );
+      return;
+    }
+    nav.push(MaterialPageRoute(builder: (_) => const PanelMikrotikPage()));
+  }
+
   @override
   void dispose() {
     _vpnForegroundSub?.cancel();
     authUserSub.cancel();
+    PushService.instance.onAbrir = null;
     super.dispose();
   }
 

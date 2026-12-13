@@ -12,6 +12,7 @@ import 'package:stark_go/pages/config_velocidades/config_velocidades_widget.dart
 import 'package:stark_go/pages/informes/informes_widget.dart';
 import 'package:stark_go/pages/lista_operadores/lista_operadores_widget.dart';
 import 'package:stark_go/pages/tutorial/tutorial_widget.dart';
+import 'package:stark_go/pages/asistente/asistente_page.dart';
 import 'package:stark_go/pages/pppoe_clientes/pppoe_clientes_widget.dart';
 import '/pages/renovar_membresia/renovar_membresia_widget.dart';
 import 'package:stark_go/pages/activar_membresia/activar_membresia_widget.dart';
@@ -2323,6 +2324,25 @@ class _HomeWidgetState extends State<HomeWidget> with TickerProviderStateMixin, 
                           onTap: () {
                             _toggleDrawer();
                             context.pushNamed(TutorialWidget.routeName);
+                          },
+                        ),
+                        // ── Zeus: asistente IA que conoce TODA la app
+                        //    (clientes, cobros, MikroTik, VPN, vouchers).
+                        //    La clave de DeepSeek vive en el VPS, no en la app.
+                        _DrawerItem(
+                          icon: Icons.auto_awesome_rounded,
+                          label: 'Zeus · Asistente IA',
+                          iconColor: AppColors.accent,
+                          badge: 'Nuevo',
+                          badgeColor: AppColors.accent,
+                          onTap: () {
+                            _toggleDrawer();
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => const AsistentePage(),
+                              ),
+                            );
                           },
                         ),
                         if (_esAdmin) ...[

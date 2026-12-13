@@ -92,6 +92,21 @@
             android:name="flutterEmbedding"
             android:value="2"/>
 
+        <!-- ── Avisos del monitor del VPS (FCM) ──
+             El VPS manda `android.notification.channelId = monitoreo_mikrotik`
+             en cada alerta. Estos dos valores son el respaldo para cuando el
+             mensaje llegue SIN `channelId` (p. ej. una prueba desde la consola de
+             Firebase): sin ellos Android lo tiraría al canal genérico
+             "Miscellaneous" (importancia baja, sin sonido) y con el icono
+             equivocado. El canal se crea desde la app (PushService.iniciar →
+             crearCanalMikrotik) con importancia máxima. -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="monitoreo_mikrotik"/>
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_icon"
+            android:resource="@mipmap/launcher_icon"/>
+
         <!-- ──────────────────────────────────────────────────────────
              Notificación de servicio en primer plano + Tile de Ajustes
              Rápidos para el túnel WireGuard (ver vpn/ en Kotlin).

@@ -8,6 +8,7 @@ import 'package:google_fonts/google_fonts.dart';
 
 import 'package:stark_go/services/vps_service.dart';
 import 'package:stark_go/services/antenas_service.dart';
+import 'package:stark_go/services/mikrotik_tunel_script.dart';
 import 'package:stark_go/services/wireguard_keygen.dart';
 import 'package:stark_go/pages/ConfigMikroTik/config_mikro_tik_widget.dart';
 
@@ -87,6 +88,14 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
   /// Subred de antenas asignada por el VPS (10.10.x.0/24). No editable.
   String? _redAntenas;
 
+  /// true si esta cuenta ya tiene su par de claves (privada o pública).
+  ///
+  /// Las claves se generan UNA sola vez por usuario autenticado: cuando ya
+  /// existen, la app las muestra en solo-lectura y oculta "Generar claves".
+  bool get _tieneClaves =>
+      _privCtrl.text.trim().isNotEmpty ||
+      (_clientPublicKey ?? '').trim().isNotEmpty;
+
   // ══════════════════════════════════════════════════════════════
   //  LADO MIKROTIK DEL TÚNEL  (colección `config_mikrotik/{uid}`)
   //
@@ -97,8 +106,7 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
   // ══════════════════════════════════════════════════════════════
   static const String _colMikrotik = 'config_mikrotik';
 
-  late final TextEditingController _subredLocalCtrl =
-      TextEditingController();
+  late final TextEditingController _subredLocalCtrl = TextEditingController();
   late final TextEditingController _ipLocalCtrl = TextEditingController();
   late final TextEditingController _mikrotikPubKeyCtrl =
       TextEditingController();
@@ -112,6 +120,13 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
 
   /// Modo **netmap**: el MikroTik traduce la subred del túnel ⇄ tu red local.
   bool _usarNetmap = false;
+
+  /// Private Key de wg1 si quedó guardada (`mikrotikPrivateKey`). Normalmente
+  /// está vacía porque RouterOS generó el par al crear la interfaz.
+  String _mikrotikPrivKey = '';
+
+  /// Muestra/oculta el script RouterOS generado.
+  bool _mostrarScriptMikrotik = false;
 
   /// IP (real o virtual) del router y API Key del VPS — solo lectura acá.
   String _mikrotikIp = '';
@@ -219,16 +234,23 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
           .get();
       if (doc.exists) {
         final d = doc.data()!;
-        _mikrotikTunelIp = (d['mikrotikTunelIp'] ?? '').toString().trim();
+        // La IP del túnel es la ASIGNADA (fija) si existe; si no, la guardada.
+        _mikrotikTunelIp = (d['mikrotikTunelIpAsignada'] ??
+                d['mikrotikTunelIp'] ??
+                '')
+            .toString()
+            .trim();
         _mikrotikIp = (d['mikrotikIp'] ?? '').toString().trim();
         _subredLocalCtrl.text = (d['subredLocal'] ?? '').toString();
         _ipLocalCtrl.text = (d['ipLocal'] ?? '').toString();
         _usarNetmap = (d['usarNetmap'] ?? false) == true;
+        _mikrotikPrivKey = (d['mikrotikPrivateKey'] ?? '').toString().trim();
         _subredAsignada = _subredLocalCtrl.text.trim();
         _vpsApiKey = (d['vpsApiKey'] ?? '').toString().trim();
         final pub = (d['mikrotikPublicKey'] ?? '').toString().trim();
         _mikrotikPubKeyCtrl.text = pub;
-        _mikrotikRegistrado = pub.isNotEmpty && d['mikrotikRegistradoEn'] != null;
+        _mikrotikRegistrado =
+            pub.isNotEmpty && d['mikrotikRegistradoEn'] != null;
       }
       // La subred del TÚNEL manda: con netmap es distinta de tu red local.
       final vpn = await FirebaseFirestore.instance
@@ -258,10 +280,7 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
   Future<bool> _persistirMikrotik() async {
     final uid = _uid;
     if (uid == null || !_configCargada) return false;
-    await FirebaseFirestore.instance
-        .collection(_colMikrotik)
-        .doc(uid)
-        .set({
+    await FirebaseFirestore.instance.collection(_colMikrotik).doc(uid).set({
       'propietarioUid': uid,
       'subredLocal': _subredLocalCtrl.text.trim(),
       'ipLocal': _ipLocalCtrl.text.trim(),
@@ -312,10 +331,18 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
     }
   }
 
-  // ── Generar la IP del túnel del MikroTik (10.50.50.x) ──
+  // ── IP del túnel del MikroTik (10.50.50.x) — UNA por cuenta ──
+  //  🔒 Una vez asignada queda FIJA para este uid: no se regenera. Si ya la
+  //  tiene, se devuelve la misma (VpsService lee `mikrotikTunelIpAsignada`).
   Future<void> _generarIpTunel() async {
     final uid = _uid;
     if (uid == null) return;
+    if (_mikrotikTunelIp.trim().isNotEmpty) {
+      _snack(
+          'Tu IP del túnel ya está asignada: $_mikrotikTunelIp (no cambia)',
+          _C.primary);
+      return;
+    }
     setState(() => _generandoIpTunel = true);
     try {
       final ip = await VpsService.generarIpTunelMikrotik();
@@ -324,11 +351,12 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
         return;
       }
       setState(() => _mikrotikTunelIp = ip);
-      await FirebaseFirestore.instance
-          .collection(_colMikrotik)
-          .doc(uid)
-          .set({'mikrotikTunelIp': ip}, SetOptions(merge: true));
-      _snack('IP del túnel del MikroTik: $ip', _C.primary);
+      await FirebaseFirestore.instance.collection(_colMikrotik).doc(uid).set({
+        'mikrotikTunelIp': ip,
+        'mikrotikTunelIpAsignada': ip,
+        'mikrotikTunelIpAsignadaEn': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+      _snack('IP del túnel del MikroTik: $ip (queda fija)', _C.primary);
     } catch (e) {
       _snack('Error: $e', _C.danger);
     } finally {
@@ -346,7 +374,8 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
       return;
     }
     if (!RegExp(r'^[A-Za-z0-9+/]{43}=$').hasMatch(pk)) {
-      _snack('La Public Key no es válida (debe tener 44 caracteres)', _C.danger);
+      _snack(
+          'La Public Key no es válida (debe tener 44 caracteres)', _C.danger);
       return;
     }
     if (_mikrotikTunelIp.isEmpty) {
@@ -368,7 +397,7 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
     if (_vpsApiKey.isEmpty) {
       _snack(
           'Falta la API Key del VPS: abrí Config. MikroTik → "Tu clave de acceso" '
-          '(se genera sola) y tocá Guardar',
+          '(se crea sola, una vez por cuenta) y volvé a intentar',
           _C.warning);
       return;
     }
@@ -413,11 +442,18 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
       return;
     }
     // Persistimos lo que el VPS confirmó (lo usa el generador de IPs de antena).
+    // La IP del túnel que devuelve el servidor es la **IP fija de la cuenta**:
+    // se guarda también en `mikrotikTunelIpAsignada` para que ninguna visita
+    // posterior la vuelva a generar (solo cambiaría si hay un choque real).
     final uid = _uid;
+    final ipTunel = _mikrotikTunelIp.trim();
     if (uid != null) {
       await FirebaseFirestore.instance.collection(_colMikrotik).doc(uid).set({
         'propietarioUid': uid,
-        'mikrotikTunelIp': _mikrotikTunelIp.isEmpty ? null : _mikrotikTunelIp,
+        if (ipTunel.isNotEmpty) ...{
+          'mikrotikTunelIp': ipTunel,
+          'mikrotikTunelIpAsignada': ipTunel,
+        },
         'mikrotikIp': _mikrotikIp.isEmpty ? null : _mikrotikIp,
         'subredLocal': _subredLocalCtrl.text.trim().isEmpty
             ? null
@@ -453,7 +489,7 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
     if (!_tunelAsignado) {
       setState(() => _testNetmap =
           '❌ Todavía no tengo la subred del túnel: registrá el peer del '
-          'MikroTik en el VPS y volvé a probar.');
+              'MikroTik en el VPS y volvé a probar.');
       return;
     }
     if (!_esIpv4(base)) {
@@ -499,7 +535,6 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
     return true;
   }
 
-
   // ── Cargar config existente / sugerir IP libre ─────────────────
   Future<void> _cargar() async {
     final uid = _uid;
@@ -543,8 +578,16 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
     }
   }
 
-  // ── Generar par de claves ─────────────────────────────────────
+  // ── Generar par de claves (UNA sola vez por cuenta) ──────────
+  //  🔒 El par de claves se genera una única vez: si la cuenta ya tiene
+  //  claves, no se regeneran (el botón desaparece). Volver a generarlas
+  //  cambiaba la Public Key registrada en el VPS una y otra vez.
   Future<void> _generarClaves() async {
+    if (_tieneClaves) {
+      _snack('Tu cuenta ya tiene claves asignadas (no se regeneran)',
+          _C.primary);
+      return;
+    }
     setState(() => _generandoClaves = true);
     try {
       final par = await WireGuardKeygen.generarParClaves();
@@ -677,11 +720,28 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
         publica = await WireGuardKeygen.derivarPublica(_privCtrl.text);
       }
 
-      // Alta automática en el VPS: si aún no hay IP asignada o la clave cambió,
-      // el servidor elige una IP libre del pool (10.50.50.x) y la guardamos.
+      // Alta automática en el VPS: si aún no hay IP, el servidor la asigna del
+      // pool (10.50.50.x). Si la cuenta YA tiene IP, reutiliza ESA aunque la
+      // clave haya cambiado: la IP es del usuario y no se renueva.
+      //
+      // v3.0 — además se re-registra cuando:
+      //   · el VPS tiene OTRA IP para la cuenta (`miIp` != address guardada) →
+      //     con una IP vieja el VPS descarta el tráfico del túnel en silencio
+      //     (AllowedIPs del peer) y todo da "timeout" aunque la VPN esté arriba;
+      //   · el VPS perdió el peer (`miPeerEnWg0 == false`) → el handshake no
+      //     completa nunca ("Handshake did not complete after 5 seconds").
+      // Si el VPS no responde (`infoVps == null`) se guarda lo que haya.
+      final infoVps = await VpsService.obtenerInfoVps();
+      final ipGuardada = _addressCtrl.text.trim().split('/').first.trim();
+      final ipVps = (infoVps?.miIp ?? '').trim();
+      final peerPerdido = infoVps != null && infoVps.miPeerEnWg0 == false;
+      final sinPeer = infoVps != null && infoVps.miPeerRegistrado == false;
       final necesitaRegistro = _addressCtrl.text.trim().isEmpty ||
           _claveNoCoincide ||
-          (publica ?? '').isEmpty;
+          (publica ?? '').isEmpty ||
+          peerPerdido ||
+          sinPeer ||
+          (ipVps.isNotEmpty && ipGuardada.isNotEmpty && ipVps != ipGuardada);
       if (necesitaRegistro) {
         final ok = await _registrarEnVps();
         if (!ok || !mounted) return;
@@ -932,17 +992,28 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
             children: [
               Expanded(
                 child: Text(
-                  'Generá el par de claves o pegá una privada existente.',
+                  _tieneClaves
+                      ? 'Tus claves ya están generadas: quedan fijas para tu '
+                          'cuenta y solo se pueden ver.'
+                      : 'Generá el par de claves o pegá una privada existente.',
                   style: GoogleFonts.spaceGrotesk(
                       color: _C.textSec, fontSize: 11, height: 1.35),
                 ),
               ),
               const SizedBox(width: 8),
-              _botonChico(
-                onTap: _generandoClaves ? null : _generarClaves,
-                label: _generandoClaves ? 'Generando…' : 'Generar claves',
-                icon: Icons.auto_fix_high_rounded,
-              ),
+              // 🔒 Una vez generadas no se vuelven a generar: el botón
+              // desaparece y en su lugar queda el chip de bloqueo.
+              if (_tieneClaves)
+                _chipFijo(
+                  label: 'Claves fijas',
+                  icon: Icons.lock_rounded,
+                )
+              else
+                _botonChico(
+                  onTap: _generandoClaves ? null : _generarClaves,
+                  label: _generandoClaves ? 'Generando…' : 'Generar claves',
+                  icon: Icons.auto_fix_high_rounded,
+                ),
             ],
           ),
           const SizedBox(height: 8),
@@ -952,16 +1023,29 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
             hint: 'Ej: 8Fd…= (44 caracteres)',
             icon: Icons.lock_rounded,
             obscure: !_mostrarPrivada,
+            readOnly: _tieneClaves,
+            lockIcon: false,
             validator: (v) => _validarClave(v, 'clave privada'),
-            suffix: IconButton(
-              icon: Icon(
-                  _mostrarPrivada
-                      ? Icons.visibility_off_rounded
-                      : Icons.visibility_rounded,
-                  size: 18),
-              onPressed: () =>
-                  setState(() => _mostrarPrivada = !_mostrarPrivada),
-            ),
+            suffix: _tieneClaves
+                ? IconButton(
+                    tooltip: 'Ver / ocultar clave',
+                    icon: Icon(
+                        _mostrarPrivada
+                            ? Icons.visibility_off_rounded
+                            : Icons.visibility_rounded,
+                        size: 18),
+                    onPressed: () =>
+                        setState(() => _mostrarPrivada = !_mostrarPrivada),
+                  )
+                : IconButton(
+                    icon: Icon(
+                        _mostrarPrivada
+                            ? Icons.visibility_off_rounded
+                            : Icons.visibility_rounded,
+                        size: 18),
+                    onPressed: () =>
+                        setState(() => _mostrarPrivada = !_mostrarPrivada),
+                  ),
           ),
           const SizedBox(height: 8),
           _tarjetaPublica(),
@@ -975,10 +1059,14 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
                   'Al tocar Guardar se actualiza tu peer automáticamente.',
             ),
           const SizedBox(height: 10),
-          // Alta automática en el VPS (hub): autocompleta servidor + IP dinámica.
+          // Alta automática en el VPS (hub): autocompleta servidor + IP.
+          // Si la cuenta ya tiene IP, el VPS reutiliza ESA (no asigna otra).
           _botonVps(
             onTap: _guardando ? null : _registrarEnVps,
             loading: _guardando,
+            label: _addressCtrl.text.trim().isEmpty
+                ? 'Registrar en el VPS (IP dinámica)'
+                : 'Registrar en el VPS · tu IP ${_addressCtrl.text.trim().split('/').first} no cambia',
           ),
 
           const SizedBox(height: 18),
@@ -1093,6 +1181,9 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
     Widget? suffix,
     bool obscure = false,
     bool readOnly = false,
+    /// Si es `false`, un campo `readOnly` conserva el `suffix` (ej. el ojito
+    /// para ver la clave privada) en vez de mostrar el candado.
+    bool lockIcon = true,
     bool enabled = true,
   }) {
     final outline = OutlineInputBorder(
@@ -1122,7 +1213,7 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
         hintText: hint,
         prefixIcon:
             icon != null ? Icon(icon, color: _C.textSec, size: 20) : null,
-        suffixIcon: readOnly
+        suffixIcon: readOnly && lockIcon
             ? const Padding(
                 padding: EdgeInsets.only(right: 12),
                 child: Icon(Icons.lock_rounded, color: _C.border, size: 18),
@@ -1170,6 +1261,31 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
                     fontWeight: FontWeight.w700)),
           ],
         ),
+      ),
+    );
+  }
+
+  /// Chip de "ya está fijo": reemplaza a los botones de generación cuando el
+  /// dato ya existe para la cuenta (no se puede regenerar).
+  Widget _chipFijo({required String label, required IconData icon}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: _C.success.withOpacity(0.1),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: _C.success.withOpacity(0.35)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, color: _C.success, size: 14),
+          const SizedBox(width: 4),
+          Text(label,
+              style: GoogleFonts.spaceGrotesk(
+                  color: _C.success,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700)),
+        ],
       ),
     );
   }
@@ -1263,6 +1379,8 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
   Widget _botonVps({
     required VoidCallback? onTap,
     bool loading = false,
+    /// Texto del botón. Cambia cuando la IP ya está asignada (es fija).
+    String label = 'Registrar en el VPS (IP dinámica)',
   }) {
     return InkWell(
       onTap: onTap,
@@ -1288,7 +1406,7 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
                     const Icon(Icons.cloud_upload_rounded,
                         color: Colors.white, size: 18),
                     const SizedBox(width: 8),
-                    Text('Registrar en el VPS (IP dinámica)',
+                    Text(label,
                         style: GoogleFonts.spaceGrotesk(
                             color: Colors.white,
                             fontSize: 13.5,
@@ -1422,7 +1540,7 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
                     Text(
                         _vpsApiKey.isEmpty
                             ? 'Falta la API Key del VPS'
-                            : 'API Key del VPS',
+                            : 'API Key del VPS · fija de tu cuenta',
                         style: GoogleFonts.spaceGrotesk(
                             color: _C.textPri,
                             fontSize: 12,
@@ -1430,9 +1548,10 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
                     const SizedBox(height: 2),
                     Text(
                         _vpsApiKey.isEmpty
-                            ? 'Abrí Config. MikroTik → "Tu clave de acceso" (se genera '
-                                'sola) y tocá Guardar para poder registrar peers.'
-                            : '${_C.mask(_vpsApiKey)} · se edita en Config. MikroTik',
+                            ? 'Abrí Config. MikroTik → "Tu clave de acceso": se crea '
+                                'sola la primera vez y queda fija para poder registrar peers.'
+                            : '${_C.mask(_vpsApiKey)} · se crea una sola vez y no se '
+                                'regenera (se ve completa en Config. MikroTik)',
                         style: GoogleFonts.spaceGrotesk(
                             color: _C.textSec, fontSize: 10.5, height: 1.35)),
                   ],
@@ -1456,6 +1575,8 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
         _buildIpTunelCard(),
         const SizedBox(height: 12),
         _buildMikrotikPeerCard(),
+        const SizedBox(height: 12),
+        _buildScriptMikrotikCard(),
       ],
     );
   }
@@ -1505,8 +1626,7 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
               border: Border.all(color: _C.warning.withOpacity(0.25)),
             ),
             child: Row(children: [
-              const Icon(Icons.swap_horiz_rounded,
-                  color: _C.warning, size: 20),
+              const Icon(Icons.swap_horiz_rounded, color: _C.warning, size: 20),
               const SizedBox(width: 10),
               Expanded(
                 child: Column(
@@ -1579,7 +1699,8 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
                       height: 14,
                       child: CircularProgressIndicator(strokeWidth: 2))
                   : const Icon(Icons.save_rounded, size: 16),
-              label: Text(_guardandoRedLocal ? 'Guardando…' : 'Guardar red local',
+              label: Text(
+                  _guardandoRedLocal ? 'Guardando…' : 'Guardar red local',
                   style: GoogleFonts.spaceGrotesk(
                       color: _C.warning,
                       fontSize: 12.5,
@@ -1641,6 +1762,23 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
               ),
           ]),
           const SizedBox(height: 4),
+          Row(children: [
+            Icon(ip.isEmpty ? Icons.timer_outlined : Icons.lock_rounded,
+                color: ip.isEmpty ? _C.textSec : _C.success, size: 13),
+            const SizedBox(width: 5),
+            Expanded(
+              child: Text(
+                ip.isEmpty
+                    ? 'Se asigna una sola vez, la primera vez que la generás.'
+                    : 'IP fija de tu cuenta: no se regenera ni cambia de número.',
+                style: GoogleFonts.spaceGrotesk(
+                    color: ip.isEmpty ? _C.textSec : _C.success,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700),
+              ),
+            ),
+          ]),
+          const SizedBox(height: 6),
           Text(
             'Es única con DOBLE control: la app busca la primera libre entre los '
             'teléfonos y otros MikroTik, y el VPS la vuelve a verificar al '
@@ -1651,29 +1789,33 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
                 color: _C.textSec, fontSize: 10.5, height: 1.4),
           ),
           const SizedBox(height: 12),
-          SizedBox(
-            height: 42,
-            child: OutlinedButton.icon(
-              onPressed: _generandoIpTunel ? null : _generarIpTunel,
-              icon: _generandoIpTunel
-                  ? const SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.auto_fix_high_rounded, size: 16),
-              label: Text(
-                  _generandoIpTunel ? 'Generando…' : 'Generar IP del túnel',
-                  style: GoogleFonts.spaceGrotesk(
-                      color: _C.primary,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w700)),
-              style: OutlinedButton.styleFrom(
-                side: BorderSide(color: _C.primary.withOpacity(0.4)),
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12)),
+          // 🔒 Con IP asignada el botón desaparece: ya no se puede regenerar.
+          if (ip.isEmpty)
+            SizedBox(
+              height: 42,
+              child: OutlinedButton.icon(
+                onPressed: _generandoIpTunel ? null : _generarIpTunel,
+                icon: _generandoIpTunel
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.auto_fix_high_rounded, size: 16),
+                label: Text(
+                    _generandoIpTunel
+                        ? 'Generando…'
+                        : 'Generar IP del túnel',
+                    style: GoogleFonts.spaceGrotesk(
+                        color: _C.primary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700)),
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(color: _C.primary.withOpacity(0.4)),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12)),
+                ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -1740,8 +1882,8 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
           ),
           IconButton(
             tooltip: 'Copiar comando',
-            icon: const Icon(Icons.copy_rounded,
-                color: Colors.white70, size: 16),
+            icon:
+                const Icon(Icons.copy_rounded, color: Colors.white70, size: 16),
             onPressed: () {
               Clipboard.setData(ClipboardData(text: cmd));
               _snack('Comando netmap copiado', _C.success);
@@ -1767,10 +1909,10 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
           const SizedBox(height: 6),
           _pasoNetmap('1',
               'Registrá el peer del MikroTik en el VPS y esperá el chip verde.'),
-          _pasoNetmap('2',
-              'Copiá el comando de acá arriba con el botón de copiar.'),
           _pasoNetmap(
-              '3', 'En Winbox: Terminal → pegá el comando → Enter (una sola vez).'),
+              '2', 'Copiá el comando de acá arriba con el botón de copiar.'),
+          _pasoNetmap('3',
+              'En Winbox: Terminal → pegá el comando → Enter (una sola vez).'),
           _pasoNetmap('4',
               'Tocá "Probar" acá abajo: si dice ✅, ya podés abrir tus antenas.'),
         ]),
@@ -1846,6 +1988,124 @@ class _ConfigVpnWidgetState extends State<ConfigVpnWidget> {
                   color: _C.textPri, fontSize: 10.5, height: 1.35)),
         ),
       ]),
+    );
+  }
+
+  // ── Tarjeta: script RouterOS generado con los datos de Firestore ──
+  //  Es el mismo generador puro (`MikrotikTunelScript`) que usa la guía:
+  //  idempotente, sin `/ip route` hacia la red local y con el listen-port
+  //  propio de wg1 (13231), no el 1234 del VPS.
+  Widget _buildScriptMikrotikCard() {
+    final resultado = MikrotikTunelScript.generar(MikrotikTunelDatos(
+      redAntenas:
+          _subredAsignada.isNotEmpty ? _subredAsignada : (_redAntenas ?? ''),
+      ipTunel: _mikrotikTunelIp,
+      publicKeyVps: _peerPubCtrl.text,
+      endpoint: _endpointCtrl.text,
+      privateKeyWg1: _mikrotikPrivKey,
+      allowedIps: _allowedCtrl.text,
+      redLocal: _subredLocalCtrl.text,
+      keepalive: int.tryParse(_keepaliveCtrl.text.trim()) ??
+          MikrotikTunelScript.keepaliveDefecto,
+      usarNetmap: _usarNetmap,
+    ));
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: _C.surfaceDim,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: _C.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            onTap: () => setState(
+                () => _mostrarScriptMikrotik = !_mostrarScriptMikrotik),
+            borderRadius: BorderRadius.circular(10),
+            child: Row(
+              children: [
+                const Icon(Icons.terminal_rounded, color: _C.primary, size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('SCRIPT PARA EL MIKROTIK (wg1)',
+                          style: GoogleFonts.spaceGrotesk(
+                              color: _C.textPri,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700)),
+                      Text(
+                          'Tus datos ya completados · idempotente · sin rutas a tu LAN',
+                          style: GoogleFonts.spaceGrotesk(
+                              color: _C.textSec, fontSize: 10)),
+                    ],
+                  ),
+                ),
+                Icon(
+                    _mostrarScriptMikrotik
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    color: _C.textSec,
+                    size: 20),
+              ],
+            ),
+          ),
+          if (resultado.advertencias.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            for (final a in resultado.advertencias)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(Icons.info_outline_rounded,
+                        color: _C.warning, size: 14),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(a,
+                          style: GoogleFonts.spaceGrotesk(
+                              color: _C.textPri, fontSize: 10, height: 1.35)),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+          if (_mostrarScriptMikrotik) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.fromLTRB(10, 10, 4, 10),
+              decoration: BoxDecoration(
+                  color: _C.dark, borderRadius: BorderRadius.circular(10)),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: SelectableText(
+                      resultado.script,
+                      style: const TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 10,
+                          color: Color(0xFF7DD3FC),
+                          height: 1.5),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Copiar script',
+                    icon: const Icon(Icons.copy_rounded,
+                        color: Colors.white70, size: 16),
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: resultado.script));
+                      _snack('Script del MikroTik copiado', _C.success);
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 

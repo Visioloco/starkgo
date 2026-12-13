@@ -15,7 +15,7 @@ app (botón *Pagar con ePayco*) y en el VPS, y qué revisar si algo falla.
 
 ## 🚀 Prueba rápida (2 minutos, en Colombia)
 
-1. Subí `functions/index.js` al VPS **y reiniciá el servicio** (`pm2 restart starkgo-api`).
+1. Subí `functions/index.js` al VPS **y reiniciá el servicio** (`pm2 restart starkgo`).
 2. En Firestore, documento **`config_pagos/epayco`**:
    **publicKey** y **privateKey** son las que hacen funcionar el checkout (las otras
    dos quedan para validar la firma del webhook), más:
@@ -179,7 +179,7 @@ el Caso B):
 |---|---|
 | `publicKey` / `privateKey` | **No** (son las mismas). Si las pegás igual en el documento, **mandan sobre** `functions/credenciales.local.json` |
 | `custIdCliente` / `pKey` | **No** (mismas; sólo se usan para validar la firma del webhook) |
-| Reiniciar el VPS | **No para cambiar config**: relee `config_pagos/epayco` cada ~15 s. Sí hay que **subir `index.js` y `pm2 restart starkgo-api`** una vez si vas a cobrar en **USD** con `montoMax` (ese `index.js` incluye la conversión del tope a COP para la app) |
+| Reiniciar el VPS | **No para cambiar config**: relee `config_pagos/epayco` cada ~15 s. Sí hay que **subir `index.js` y `pm2 restart starkgo`** una vez si vas a cobrar en **USD** con `montoMax` (ese `index.js` incluye la conversión del tope a COP para la app) |
 | Variables de entorno del VPS | No, salvo que quieras (`EPAYCO_MODE=live`): el `modo` de Firestore **siempre gana** |
 | Reglas de Firestore | Mantené `config_pagos` cerrado: `match /config_pagos/{doc} { allow read, write: if false; }` |
 
@@ -502,6 +502,358 @@ próxima compilación lleva tres mejoras:
 
 ---
 
+## 6.c 🔁 «Actualizo o remuevo el pago en el panel de ePayco y la app no cambia de estado»
+
+**Auditoría del 31/10/2026.** Esto es lo que hacía el VPS **antes** de los
+arreglos de esta sección:
+
+| Situación | Qué pasaba |
+|---|---|
+| **Pago en efectivo (Efecty)** que se acredita días después | Dependía 100% del webhook. Si el cliente volvía del checkout con `?ref_payco=` (lo normal), la referencia **no se guardaba** en la orden → “Verificar estado” no tenía con qué consultar a ePayco → quedaba `PENDIENTE` para siempre |
+| **Actualizás** la transacción en el panel de ePayco (p. ej. de pendiente a aprobada) | ePayco **no manda webhook** por cambios hechos en el panel. Sólo se recuperaba si el cliente tocaba “Verificar estado” dentro de los ~4 min del auto-chequeo |
+| **Removés / reversás / anulás** el pago | **Nada lo detectaba**: la orden quedaba `PAGADO` y `activado: true` para siempre, y la membresía seguía activa |
+| Cliente con **más de 25 órdenes** | `limit(25)` sin `orderBy` (Firestore devuelve por ID) dejaba afuera **los pagos más nuevos**, justo los que se reclaman |
+
+**Qué se arregló (todo en el VPS: no hay que compilar app nueva):**
+
+| Arreglo | Dónde |
+|---|---|
+| El checkout manda `extra1=uid`, `extra2=planId`, `extra3=factura` → vuelven siempre (`x_extra1/2/3`), aunque ePayco no repita `x_id_invoice` | `/epayco/checkout` |
+| La vuelta del navegador **guarda `refPayco`** en la orden, incluso si el pago quedó pendiente (= el efectivo se puede reconsultar) | `/epayco/respuesta` |
+| 🔒 **No se activa sin prueba**: hace falta la firma MD5 válida **o** que la API de ePayco confirme que la transacción está aprobada. Antes, un `POST`/`GET` con `x_cod_response=1` regalaba membresías | `/epayco/confirmacion`, `/epayco/respuesta` |
+| Un “pendiente” atrasado ya no deshace un cobro `PAGADO`, y un `REVERSADO` no revive | `epayco_estado.js` (con tests) |
+| **Conciliación automática cada 15 min**: activa pendientes que ePayco ya acreditó y marca los reversos | `conciliarEpayco()` |
+| Conciliación manual para soporte | `GET /epayco/reconciliar?apikey=…` |
+| “Verificar estado” mira las **50** órdenes más nuevas (ordenadas en memoria) | `epaycoVerificarPagos()` |
+
+### ¿Y al reverso le cortás la membresía?
+
+Por defecto **NO**: la orden queda con `estado: "REVERSADO"` (+ `reversadoEn`,
+`estadoEpayco`) y en el log sale
+`[EPAYCO] ⚠️ SG-… estaba PAGADO pero ePayco ahora informa "…" → REVERSADO`.
+Si querés que además el cliente quede inactivo (`activo: false` +
+`pagoReversado: true` + `pagoReversadoFactura`):
+
+```json
+// config_pagos/epayco
+{ "revertirAuto": true }
+```
+
+> Antes de prenderlo, hacé **un** reverso de prueba en el panel y mirá el log:
+> tiene que decir `REVERSADO`. Si ePayco devolviera otra cosa (o no contestara),
+> el VPS **no toca nada** (así nunca corta a un cliente que sí pagó).
+
+Para **apagar** la conciliación automática:
+
+```json
+// config_pagos/epayco
+{ "conciliarAuto": false }
+```
+
+(o variables de entorno `EPAYCO_CONCILIAR_AUTO=false`, `EPAYCO_CONCILIA_MIN=15`).
+
+### Cómo desplegarlo (⚠️ son DOS archivos, en `/opt/starkgo/`)
+
+> **La carpeta es la que diga `pm2 describe starkgo | grep 'exec cwd'`.**
+> En este VPS es **`/opt/starkgo`** y los archivos van **planos** ahí
+> (`/opt/starkgo/index.js`, `/opt/starkgo/asistente.js`, `/opt/starkgo/cola.js`),
+> **no** en `/opt/starkgo/functions/`.
+
+`index.js` hace `require('./epayco_estado')`. Desde el 31/10/2026 **ya no se cae**
+si falta (usa una copia interna y lo avisa en el log), pero sin el archivo la
+lógica queda duplicada: subí siempre los dos.
+
+```bash
+# en tu PC, desde la carpeta del proyecto
+scp functions/index.js          root@5.161.88.42:/opt/starkgo/index.js
+scp functions/epayco_estado.js  root@5.161.88.42:/opt/starkgo/epayco_estado.js
+# (si nunca lo subiste: también ./asistente.js → /opt/starkgo/asistente.js)
+
+# en el VPS
+cd /opt/starkgo && node --check index.js && pm2 restart starkgo
+sleep 3 && curl -s http://127.0.0.1:3000/ | head -c 600
+```
+
+En el JSON de `curl` tienen que aparecer `"endpoints_epayco": […] /epayco/reconciliar`
+y `"asistente_instalado": true`. Si el `curl` no devuelve nada, el proceso no
+arrancó: `pm2 logs starkgo --err --lines 40 --nostream` (el motivo está ahí).
+
+### Cómo verificarlo en 3 pasos
+
+```
+# 0) ¿El VPS quedó con la versión nueva? (una sola vez)
+http://5.161.88.42:3000/
+#   en el JSON tiene que aparecer  "endpoints_epayco": [ … "/epayco/reconciliar" … ]
+#   si NO está ese bloque → el index.js del VPS es viejo (no se subió o no se reinició)
+
+# 1) ¿Sigue todo bien? (conciliación manual de las últimas órdenes)
+http://5.161.88.42:3000/epayco/reconciliar?apikey=starkgo_admin_2025&dias=30
+
+# 2) Una orden concreta (mirá estado / refPayco / activado / reversadoEn)
+http://5.161.88.42:3000/epayco/estado?factura=SG-XXXXXX-YYYY
+
+# 3) Log del VPS
+pm2 logs starkgo | grep EPAYCO
+```
+
+`/epayco/reconciliar` devuelve, por factura:
+`activado` · `reversado` · `sin-cambios` · `revisar-manual` ·
+`api-sin-respuesta` · `sin-refpayco`.
+
+---
+
+## 6.d 🚧 «El cliente paga y la app se queda colgada» (diagnóstico nuevo del 21/09)
+
+Síntoma exacto: el cliente entra al WebView, ve el checkout de ePayco, intenta pagar,
+**la app nunca vuelve ni activa la membresía** y en Firestore la orden queda
+`epayco_ordenes/<factura>` con `estado: "CREADA"` para siempre.
+
+Causa: cuando ePayco **rechaza** el cobro (llaves de pruebas con `modo=live`, moneda
+no habilitada, cuenta sin producción, etc.) su checkout se queda **mudo**: no
+redirige a `/epayco/respuesta` y no manda `/epayco/confirmacion`. No hay error en
+ningún log porque nunca hubo una transacción.
+
+### Qué se agregó en el `index.js`
+
+| Dónde | Qué hace ahora |
+|---|---|
+| Página `/epayco/checkout` | Anota `checkoutAbiertoEn`, `checkoutAbiertoVeces` y `checkoutAbiertoModo` en la orden (así se sabe si el cliente **llegó** a ePayco) |
+| Página `/epayco/checkout` | Enlace **“Volver a la app”** pintado **antes** de llamar a ePayco (sirve si el checkout no abre o si el cliente lo cierra) → `starkgo://pago/pendiente` |
+| Página `/epayco/checkout` | `ePayco.checkout.onClosed(...)` → vuelve solo a la app a los 2,5 s (si el pago salió bien, el redirect de `/epayco/respuesta` gana la carrera) |
+| Página `/epayco/checkout` | A los **20 s**: si el checkout no pintó nada en pantalla, avisa que no cargó (antes la pantalla quedaba muda) |
+| Página `/epayco/checkout` | Cartel visible **“⚠️ MODO DE PRUEBAS: este cobro NO es real”** cuando `modo != live` |
+| `POST /epayco/confirmacion` | ⚠️ **Antes**: si la firma no coincidía devolvía **401 sin consultar la API** → con llaves rotadas o de otra cuenta se perdían **todos** los cobros reales. **Ahora**: si la notificación dice APROBADA, se contrasta con la API de ePayco (que sólo responde con nuestras llaves privadas) y, si confirma, se activa igual |
+| `GET /epayco/diag` | Nuevos campos **`avisos[]`** (configuración que rompe el cobro) y **`resumenOrdenes`** (cuántos abrieron el checkout y cuántos pagos volvieron) |
+
+### Desplegarlo (una sola vez)
+
+```bash
+# en tu PC, desde la carpeta del proyecto
+scp functions/index.js root@5.161.88.42:/opt/starkgo/index.js
+
+# en el VPS
+pm2 restart starkgo
+pm2 logs starkgo --lines 30 --nostream | grep EPAYCO
+```
+
+> Si `pm2 describe starkgo | grep 'exec cwd'` muestra otra carpeta, subí el
+> `index.js` a **esa** carpeta (plano, junto a `epayco_estado.js`).
+
+### Leer el diagnóstico (30 segundos)
+
+```bash
+curl -s 'http://5.161.88.42:3000/epayco/diag?refrescar=1'
+```
+
+Mirá **primero `avisos[]`** (si está vacío, la configuración está bien):
+
+| Aviso | Qué significa | Qué hacer |
+|---|---|---|
+| 🚨 `modo=live con LLAVES DE PRUEBA` | Se está cobrando en producción con la cuenta **sandbox** de ePayco: el checkout abre, ePayco rechaza el cobro y la orden queda `CREADA` | Pegar las llaves **de producción** en `config_pagos/epayco` (paso 3) |
+| `produccion=true` pero `modo=`… | El botón se ve en la app pero los cobros son **simulados** (no entra dinero) | Poner `modo=live` cuando estén las llaves reales |
+| `La publicKey es la de pruebas pero el custIdCliente no` | Llaves **mezcladas** de dos cuentas → la firma del webhook nunca coincide | Cargar las 4 llaves de la **misma** cuenta |
+| `firmaObligatoria=true y pKey es la de pruebas…` | Igual que arriba, visto desde `p_key` | Ídem |
+| `moneda=USD con pais=CO` | La cuenta puede no tener habilitado el cobro en esa moneda | Ver paso 3.b |
+| `Diagnóstico: N órdenes abrieron el checkout y NINGUNA tiene refPayco` | Los clientes **sí** llegaron a ePayco y **ningún** cobro se completó → el problema está del lado de ePayco (llaves/modo/moneda), **no** en la app | Revisar `avisos[]` + panel de ePayco → Transacciones |
+
+Y después `resumenOrdenes`:
+
+| Campo | Cómo leerlo |
+|---|---|
+| `checkoutAbierto` | Órdenes en las que el WebView **cargó** `/epayco/checkout` |
+| `nuncaAbrieronCheckout` | Órdenes `CREADA` sin `checkoutAbiertoEn` → el WebView **no cargó la página** (red, URL, VPS caído) |
+| `sinConfirmar` | Órdenes todavía en `CREADA`/`PRUEBA` |
+| `pagadas` | Órdenes ya `PAGADO` |
+| `conRefPayco` | Órdenes con `refPayco` (ePayco **sí** creó la transacción) |
+| `volvieronPorNavegador` | Órdenes que volvieron por `/epayco/respuesta` (`origen: "respuesta"`) |
+
+Lectura rápida:
+
+- `checkoutAbierto > 0` y `conRefPayco = 0` → **ePayco no está cobrando** (llaves/modo/moneda).
+- `nuncaAbrieronCheckout ≈ sinConfirmar` → el problema es **antes**: el WebView no llega a la página.
+- `conRefPayco > 0` y `pagadas = 0` → el cobro existe: resolvelo con `/epayco/reconciliar?apikey=…` (ver 6.c).
+
+### Verificación final (pago real de $5.000)
+
+```bash
+# 1) ¿La orden del cliente abrió el checkout?
+curl -s 'http://5.161.88.42:3000/epayco/estado?factura=SG-…'
+
+# 2) ¿Cambió a PAGADO?
+curl -s 'http://5.161.88.42:3000/epayco/ordenes?apikey=…&limite=5'
+```
+
+En el WebView (`/epayco/checkout`) ya no hay callejón sin salida: si ePayco no
+carga o el cliente cierra el pago, vuelve a la app y desde **“Pago pendiente”**
+toca **“Verificar estado”**.
+
+---
+
+
+## 6.e 🧨 «Ya recibí pagos en ePayco pero la app se queda en *Verificando*» (09/11/2026)
+
+Este fue el caso **real**, medido con los datos del VPS (no es teoría). Comparando
+las órdenes de `epayco_ordenes`:
+
+```text
+20-21/09/2026 → 5 órdenes con refPayco y origen "confirmacion"   ✅ (el webhook llegaba)
+13/10 al 09/11 → 69 órdenes, TODAS: estado CREADA
+                 refPayco: null · origen: null · codResponse: null  ❌
+```
+
+**Qué significa:** hasta el 21/09 el webhook de ePayco llegaba y activaba; **después
+de esa fecha no llegó ni una sola vez**. La causa es la configuración: el checkout
+decide el modo con esta línea de `/epayco/checkout`:
+
+```js
+var TEST = cfg.modo === 'live' ? 'false' : 'true';
+```
+
+Con `modo: "live"` ePayco cobra en **producción**; si las llaves cargadas son las de
+la **cuenta sandbox** (`publicKey e1c82497…` / `custIdCliente 1593290`), ePayco
+**rechaza la transacción y NO manda `POST /epayco/confirmacion`** → la orden queda
+`CREADA` para siempre y la app muestra "Verificando" sin fin.
+
+### Ver la config REAL en 1 comando (sin abrir Firestore)
+
+```bash
+curl -s 'http://5.161.88.42:3000/epayco/config?apikey=starkgo_admin_2025'
+```
+
+Devuelve `modo`, `produccion`, `moneda`, `pais`, las llaves **enmascaradas**,
+`checkoutUsaTest` (lo que termina en `TEST`) y `avisos[]`.
+
+### Cambiarla en 1 comando
+
+```bash
+# Probar el flujo completo en sandbox (no entra dinero, pero la membresía SÍ se activa)
+curl -s 'http://5.161.88.42:3000/epayco/config?apikey=starkgo_admin_2025&modo=test&moneda=COP&produccion=true'
+
+# Volver a cobrar de verdad (sólo con llaves de PRODUCCIÓN cargadas)
+curl -s 'http://5.161.88.42:3000/epayco/config?apikey=starkgo_admin_2025&modo=live&moneda=COP'
+
+# Cargar las 4 llaves de una (panel de ePayco → Integraciones → API)
+curl -s 'http://5.161.88.42:3000/epayco/config?apikey=starkgo_admin_2025&publicKey=XXX&privateKey=YYY&custIdCliente=ZZZ&pKey=WWW'
+```
+
+- ⚠️ El VPS re-lee `config_pagos/epayco` cada **15 s**: **no hace falta reiniciar pm2**.
+- Valida antes de escribir (`modo` = test|live, `moneda` = 3 letras, booleanos
+  reales, llaves largas) y devuelve `avisos[]` con lo que sigue mal.
+- También acepta los campos por **body JSON**: `POST /epayco/config?apikey=…` con
+  `{"modo":"test","moneda":"COP"}`.
+
+### Recuperar los cobros que quedaron SIN `refPayco`
+
+`/epayco/reparar`, `/epayco/reconciliar`, el cron y el botón **"Verificar estado"**
+sólo pueden consultarle la API a una orden **que tenga `refPayco`**. Las 69 órdenes
+trabadas no lo tienen → **no se podían reparar ni a mano**. Ahora sí:
+
+```bash
+# 1) En el panel de ePayco (Transacciones) buscá la factura SG-XXXXXX-YYYY
+#    y copiá su "ref_payco".
+# 2) Pasala acá: se VERIFICA contra la API (esa es la prueba del cobro),
+#    se guarda en la orden y se extiende la membresía.
+curl -s 'http://5.161.88.42:3000/epayco/reparar?apikey=starkgo_admin_2025&factura=SG-XXXXXX-YYYY&ref=386621824'
+```
+
+Responde `activado: true` + `vence` (la nueva fecha de vencimiento). Si la orden ya
+tenía **otra** ref guardada responde **409** (para no activar dos veces la misma
+compra = dos meses regalados); si estás seguro de que la guardada está mal, agregá
+`&pisarRef=1`.
+
+> ✅ Después de repararla, la orden ya tiene `refPayco`: desde ese momento
+> `/epayco/reconciliar` y la conciliación automática la controlan solas.
+
+### Reparar las 69 de una sola vez (`POST`, con simulación previa)
+
+Copiar 69 `ref_payco` de a uno no es viable. Se pega el texto **tal cual sale del
+panel** (CSV, "copiar tabla" de Excel, una línea por cobro, columnas en cualquier
+orden) y se reparan todas juntas:
+
+```bash
+# 1) SIMULACIÓN: consulta a ePayco y NO escribe NADA (mirá el resumen primero)
+curl -s -X POST 'http://5.161.88.42:3000/epayco/reparar?apikey=starkgo_admin_2025&dry=1' \
+     -H 'Content-Type: text/plain' \
+     --data-binary 'SG-o6yXXG-MUA8VJN2;386594168
+SG-eSz3gd-MUAPHZFH;386621824'
+
+# 2) Desde un archivo (lo que exporta el panel de ePayco)
+curl -s -X POST 'http://5.161.88.42:3000/epayco/reparar?apikey=starkgo_admin_2025&dry=1' \
+     -H 'Content-Type: text/plain' --data-binary @cobros.csv
+
+# 3) Cuando el resumen te cierre: sin `dry=1` → activa de verdad
+curl -s -X POST 'http://5.161.88.42:3000/epayco/reparar?apikey=starkgo_admin_2025' \
+     -H 'Content-Type: text/plain' --data-binary @cobros.csv
+```
+
+Devuelve `total`, `activadas`, `activaria` (simulación), `yaEstaban`,
+`sinConfirmar`, `errores` y el detalle **por factura**. También acepta JSON:
+
+```bash
+curl -s -X POST 'http://5.161.88.42:3000/epayco/reparar?apikey=starkgo_admin_2025' \
+     -H 'Content-Type: application/json' \
+     -d '{"refs":[{"factura":"SG-o6yXXG-MUA8VJN2","ref":"386594168"}]}'
+```
+
+Reglas que **no** se saltean (todas existen para no regalar membresías):
+
+- La ref se **verifica contra la API** antes de activar. Si ePayco no la da por
+  aprobada, esa factura no se activa y se informa (`estadoEpayco`, `errorEpayco`).
+- La orden **ya tenía otra** ref → **409**, salvo `&pisarRef=1`.
+- La ref es **de otra factura** (la API devuelve `x_id_invoice`) → **409**, salvo
+  `&pisarRef=1`. Es el error típico al copiar la fila de al lado.
+- La clave de idempotencia sigue siendo `pago_<ref>`: reparar dos veces la misma
+  factura **no suma dos veces** los meses.
+- Tope: **200 facturas** por request (cada una es 1 consulta a la API).
+- El `dry=1` de una sola factura también sirve como **botón de póker**: dice qué
+  opina ePayco de esa ref sin tocar Firestore.
+
+### ¿Los cobros de 20-21/09 fueron reales o de prueba? (medido el 09/11/2026)
+
+Antes de reparar conviene saber qué pasó, porque cambia la decisión. Lo que hay
+guardado en el VPS:
+
+| Factura | Estado | `refPayco` | `transaccionId` | `modo` guardado | Monto |
+|---|---|---|---|---|---|
+| `SG-o6yXXG-MUA8IKE6` | PAGADO | 386594168 | 386594168 | **test** | 15 USD |
+| `SG-o6yXXG-MUA93W9V` | PAGADO | 386594503 | 386594503 | **test** | 39 USD |
+| `SG-eSz3gd-MUAPHZFH` | PAGADO | 386621824 | 386621824 | **test** | 8 USD |
+
+Tres señales para mirar con lupa:
+
+1. **`modo: "test"` en las tres**: el checkout se lanzó pidiendo el ambiente de
+   pruebas (`TEST=true`). Es lo contrario de lo que quedó configurado después
+   (`modo: live`), y después no llegó **ni una** notificación.
+2. **`refPayco == transaccionId`**: en un cobro de tarjeta de producción ePayco
+   devuelve dos identificadores distintos; que sean el mismo número es lo habitual
+   en el ambiente de pruebas.
+3. Con las llaves cargadas **hoy**, la API contesta `referencePayco invalid (E0100)`
+   para esas 5 refs: la cuenta de esas llaves **no las reconoce**. O son de sandbox,
+   o las llaves se cambiaron después del 21/09.
+
+Para salir de la duda **sin abrir el panel ni Firestore**:
+
+```bash
+curl -s 'http://5.161.88.42:3000/epayco/reparar?apikey=starkgo_admin_2025&factura=SG-eSz3gd-MUAPHZFH&dry=1'
+```
+
+Cómo leerlo:
+
+| Lo que devuelve | Qué significa |
+|---|---|
+| `prueba: "true"` | Fue un cobro de **sandbox**: la membresía está bien activada, pero esa plata no entró por ePayco |
+| `prueba: "false"` + `estadoEpayco: "Aceptada"` | Fue **real**: lo único roto es el webhook (URL de confirmación + `POST /epayco/config`) |
+| `errorEpayco: "referencePayco invalid"` | Esas llaves no son las del cobro: cargá las de la cuenta donde está el dinero |
+
+> ⚠️ Regla que no falla: **el ambiente del checkout (`TEST`), el de las llaves y el
+> de la URL de confirmación tienen que ser el MISMO**. Si el único combo que hasta
+> hoy produjo notificaciones fue `TEST=true`, hacé un cobro chico con `modo=test`
+> y mirá el panel: si entra plata real, ese es tu modo; si no, hay que pedirle a
+> ePayco las llaves de **producción** de la cuenta que cobra. Cambiar `modo` sin
+> cambiar las llaves fue justo lo que dejó 69 compras en el aire.
+
+---
+
 ## 7. Endpoints del VPS
 
 | Método | Ruta | Para qué |
@@ -511,9 +863,13 @@ próxima compilación lleva tres mejoras:
 | GET | `/epayco/respuesta` | Vuelve el navegador del cliente → consulta el estado real en ePayco y regresa a la app |
 | POST | `/epayco/confirmacion` | Webhook de ePayco (respaldo, sin sesión) |
 | POST | `/epayco/verificar` | Lo usa el botón **“Verificar estado”**: activa los cobros de ePayco ya aprobados (requiere token) |
-| GET | `/epayco/reparar?apikey=…&factura=SG-…` | **Soporte**: activa un pago que quedó pendiente (o `&uid=…` para todas sus órdenes) |
+| GET | `/epayco/reparar?apikey=…&factura=SG-…` | **Soporte**: activa un pago que quedó pendiente (o `&uid=…` para todas sus órdenes). Con **`&ref=REF_PAYCO`** completa la referencia que nunca se guardó (ver 6.e). Con `&dry=1` dice qué opina ePayco **sin escribir nada** |
+| POST | `/epayco/reparar?apikey=…[&dry=1]` | **Soporte**: repara **en lote** pegando el texto/CSV del panel o JSON `{"refs":[{"factura":"SG-…","ref":"386…"}]}` (hasta 200). Devuelve `activadas`/`activaria`/`errores` por factura (ver 6.e) |
+| GET | `/epayco/config?apikey=…` | **Soporte**: muestra la config efectiva (llaves enmascaradas, `checkoutUsaTest`, `avisos[]`) |
+| POST | `/epayco/config?apikey=…&modo=test&moneda=COP&produccion=true` | **Soporte**: cambia `modo`/`moneda`/`pais`/`produccion`/llaves **sin abrir Firestore** ni reiniciar (ver 6.e) |
 | GET | `/epayco/ordenes?apikey=…&limite=20` | **Soporte**: últimas órdenes con estado, ref, monto y si quedaron activadas |
-| GET | `/epayco/diag` | Diagnóstico + sesión de prueba real. Con `?planId=1a` o `?monto=383100` prueba ese monto (así medís el tope real de la cuenta) |
+| GET | `/epayco/reconciliar?apikey=…[&uid=…][&dias=30]` | **Soporte**: contrasta las órdenes recientes contra ePayco → **activa** las acreditadas y marca **REVERSADO** las reversadas/anuladas (ver 6.c) |
+| GET | `/epayco/diag` | Diagnóstico + sesión de prueba real. Con `?planId=1a` o `?monto=383100` prueba ese monto (así medís el tope real de la cuenta). **Empezá por `avisos[]` y `resumenOrdenes`** (ver 6.d) |
 | GET | `/epayco/test-orden?planId=1m` | Prueba el pago completo sin celular (sólo en modo test) |
 | GET | `/epayco/estado?factura=SG-…` | Consultar una orden (soporte) |
 | POST | `/mp/verificar` | Lo usa el botón **“Verificar estado”** para Mercado Pago: busca los pagos **aprobados** del usuario y activa la membresía (requiere token) |
@@ -544,12 +900,20 @@ registrarlas es lo recomendado.)
 
 Campo `firmaObligatoria` de `config_pagos/epayco`:
 
-- `false` (por defecto): si la firma no coincide, se **avisa en el log** y la
-  orden igual se procesa según `x_cod_response`. Se usa los primeros días
-  para no trabar un cobro real por un detalle de firma.
+- `false` (por defecto): si la firma no coincide, se **avisa en el log** y el
+  cobro se procesa según `x_cod_response` **sólo si** la API de ePayco confirma
+  que la transacción está aprobada (`transaction/detail`).
 - `true`: si la firma no coincide, la transacción se **descarta** (401 en la
   confirmación y `starkgo://pago/fallido` en la respuesta). Ponelo en `true`
   cuando ya hayas visto `firma=OK` en un pago de prueba.
+
+> 🔒 **Cambio del 31/10/2026 (importante):** antes, con `firmaObligatoria:false`
+> un `POST /epayco/confirmacion` con `x_cod_response=1&x_id_invoice=SG-…`
+> activaba la membresía **sin ninguna prueba** (el endpoint no pide sesión).
+> Ahora, para aprobar, se exige **firma válida o confirmación de la API**. Si
+> el log muestra `⛔ Confirmación de cobro RECHAZADA`, revisá `custIdCliente` /
+> `pKey` (firma) y `publicKey` / `privateKey` (API): con esas 4 llaves el cobro
+> entra por cualquiera de las dos vías.
 
 ---
 
@@ -557,7 +921,8 @@ Campo `firmaObligatoria` de `config_pagos/epayco`:
 
 | Síntoma | Causa / solución |
 |---|---|
-| **El WebView muestra "404 page not found"** | El VPS está abriendo el checkout **por URL** (`secure.epayco.co/checkout.php?sessionId=`), que es el checkout **V1** y no entiende una sesión V2. Hay que **subir el `index.js` nuevo y reiniciar** (`pm2 restart starkgo-api`): ahora `initPoint` apunta a nuestra página `/epayco/checkout?factura=…`, que carga `checkout.js` → `checkout-v2.js` y abre el checkout con `configure({sessionId}).open()` |
+| **`pm2` dice `online` pero la app no conecta en NINGUNA pantalla** (`uptime: 0`, `restarts` subiendo) | El proceso **está en bucle de reinicio**. Casi siempre es un archivo que falta: `pm2 logs starkgo --err --lines 40 --nostream` → `Cannot find module './epayco_estado'` (o `'./asistente'`). Solución: subir ese archivo a **la misma carpeta que `index.js`** (`pm2 describe starkgo \| grep 'exec cwd'` → en este VPS `/opt/starkgo/`, plano, **no** en `/opt/starkgo/functions/`) y `pm2 restart starkgo`. Comprobar: `curl -s http://127.0.0.1:3000/ \| head -c 600` |
+| **El WebView muestra "404 page not found"** | El VPS está abriendo el checkout **por URL** (`secure.epayco.co/checkout.php?sessionId=`), que es el checkout **V1** y no entiende una sesión V2. Hay que **subir el `index.js` nuevo y reiniciar** (`pm2 restart starkgo`): ahora `initPoint` apunta a nuestra página `/epayco/checkout?factura=…`, que carga `checkout.js` → `checkout-v2.js` y abre el checkout con `configure({sessionId}).open()` |
 | **El checkout muestra $0.00** | La página le está pasando sólo el `sessionId` sin los datos de la orden. Con el `index.js` nuevo la página lee `epayco_ordenes/<factura>` y le manda `amount`, `description`, `invoice`, `currency` → vuelve a mostrar el monto correcto |
 | Error `[VALIDATION_ERROR] - property Amount must be between X and Y` | Ese es el rango que acepta **tu cuenta**. Medido el **21/09/2026**: **5.000–5.000.000 COP** (o sea, los 8 planes entran: el `200000` visto el 20/09 ya no aplica). Para verlo con tus llaves actuales: `/epayco/diag?planId=1a&refrescar=1` → mirá `montoAceptado` / `limiteEpayco` |
 | El botón no aparece en la app | `config_pagos/epayco.produccion` está en `false`, o el VPS no pudo leer Firestore (mirá los logs `[EPAYCO]`). Abrí `/epayco/diag` |
@@ -572,6 +937,14 @@ Campo `firmaObligatoria` de `config_pagos/epayco`:
 | **El pago se acreditó pero la app quedó en "pendiente" y "Verificar estado" no hacía nada** | Bug encontrado el 21/09: esa pantalla pedía siempre `/rapid/verificar` y para ePayco no miraba nada. Con el `index.js` actual el botón revisa Rapid **y** ePayco, y consulta el estado real a ePayco → se activa al toque (ver punto 6.b) |
 | Se activó dos veces | No debería: la llave `pago_<x_ref_payco>` lo evita |
 | Al volver del checkout dice "pendiente" | Ahora la vuelta **consulta el estado real a ePayco**: sólo queda en pendiente si ePayco todavía **no aprobó** el cobro (PSE/efectivo tardan). Cuando aprueba, se activa sola o con "Verificar estado" |
+| **Actualizo / remuevo el pago en el panel de ePayco y la app no cambia de estado** | ePayco **no manda webhook** por cambios hechos en su panel. Ahora el VPS lo concilia solo cada 15 min (`conciliarEpayco`) y hay un botón de soporte: `GET /epayco/reconciliar?apikey=…` (ver 6.c) |
+| **Pago en efectivo (Efecty) acreditado y sigue pendiente** | Antes la orden no guardaba `refPayco`, así que “Verificar estado” no podía consultar a ePayco. Ya se guarda en la vuelta del navegador y la conciliación automática lo activa en ≤15 min (ver 6.c) |
+| La orden quedó `estado: "REVERSADO"` | ePayco informó un reverso/anulación: la orden ya no cuenta como pago válido. La membresía **no** se corta sola (salvo `revertirAuto: true`). Si fue un error de ePayco, reconsultá con `/epayco/reparar?apikey=…&factura=…` |
+| Log: `⛔ Confirmación de cobro RECHAZADA` | El webhook llegó sin firma válida y la API tampoco confirmó el cobro. Revisá `custIdCliente`/`pKey` y `publicKey`/`privateKey` en `config_pagos/epayco` (ver punto 8) |
+
+| **El cliente dice «pagué» y la orden sigue en `CREADA` (la app se quedó colgada en el WebView)** | Casi siempre: el checkout abrió, ePayco **rechazó el cobro** y no redirigió ni mandó el webhook. Corré `/epayco/diag?refrescar=1` y mirá **`avisos[]`**: si dice `modo=live con LLAVES DE PRUEBA`, hay que cargar las llaves de producción. Si `resumenOrdenes.checkoutAbierto > 0` y `conRefPayco = 0`, el problema está **del lado de ePayco**, no en la app (ver 6.d) |
+| **La orden quedó `CREADA` y no tiene `checkoutAbiertoEn`** | El WebView **nunca cargó** `/epayco/checkout` (URL del VPS, red del cliente, proceso caído). Probá `urlCheckoutPrueba` de `/epayco/diag` en el navegador del celular (ver 6.d) |
+| **Se subió el `index.js` nuevo pero `/epayco/diag` no muestra `avisos`** | El VPS quedó con el archivo viejo o el proceso no se reinició: `scp functions/index.js root@5.161.88.42:/opt/starkgo/index.js` y `pm2 restart starkgo` (ver 6.d) |
 
 ---
 

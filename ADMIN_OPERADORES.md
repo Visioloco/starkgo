@@ -272,7 +272,7 @@ curl -s http://5.161.88.42:3000/ | grep -o '/admin/eliminar-operador'  # debe ap
 ```
 
 > 🕓 **Estado al documentar esto:** el VPS responde
-> `{"status":"StarkGo API v2.8","endpoints_wireguard":[...],"endpoints_cola":[...]}`
+> `{"status":"StarkGo API v3.0","endpoints_wireguard":[...],"endpoints_cola":[...]}`
 > **sin** `endpoints_admin`, es decir que **todavía corre el `index.js` viejo**:
 > faltan los dos pasos de arriba. (El marcador `endpoints_pagos` tampoco aparece
 > en esa respuesta.)

@@ -196,6 +196,55 @@ test('MOROSOS: reactivar saca la IP SÓLO de `morosos` (no de otras listas)', ()
   assert.doesNotMatch(rsc, /find where address="192\.168\.1\.50"\]\] > 0/, 'nunca sin filtro de lista');
 });
 
+test('MOROSOS: reactivar sin IP saca el corte por `comment` (mismo nombre que el corte)', () => {
+  // Antes, un `desbloquear` sin IP válida devolvía '' y no salía nada: el
+  // cliente pagaba, quedaba `activo` en la app y seguía sin internet porque
+  // su IP seguía en `morosos`.
+  cola.encolar(APIKEY, { accion: 'desbloquear', ip: '', nombre: 'Juan Perez' });
+  const rsc = rscDe();
+  assert.match(rsc, /find where comment="Juan Perez" and list="morosos"/);
+  assert.match(rsc, /\/ip firewall address-list remove/);
+  assert.doesNotMatch(rsc, /list="starkgo"/, 'no toca otras listas');
+});
+
+test('MOROSOS: reactivar usa la IP y deja el comentario de RESPALDO', () => {
+  // El corte se guardó con la IP de ese día. Si el DHCP de la antena le dio
+  // otra, borrar sólo por `address=` no sacaba nada: el respaldo por
+  // `comment=` (dentro del else) limpia el corte viejo.
+  cola.encolar(APIKEY, { accion: 'desbloquear', ip: '192.168.1.50', nombre: 'Juan Perez' });
+  const rsc = rscDe();
+  const porIp = rsc.indexOf('find where address="192.168.1.50" and list="morosos"');
+  const porNombre = rsc.indexOf('find where comment="Juan Perez" and list="morosos"');
+  assert.ok(porIp >= 0, 'borra por IP');
+  assert.ok(porNombre > porIp, 'el comentario es el respaldo (va después)');
+  assert.match(rsc, /else=\{/);
+  assert.doesNotMatch(rsc, /list="starkgo"/, 'no toca otras listas');
+});
+
+test('MOROSOS: el respaldo por comentario del pago coincide con el del corte', () => {
+  // El corte (Detalle cliente) y el pago (Registrar pago) tienen que usar el
+  // MISMO `comment`, si no el respaldo no encuentra nada.
+  cola.encolar(APIKEY, { accion: 'bloquear', ip: '192.168.1.50', nombre: 'Juan Perez' });
+  const ida = rscDe();
+  assert.match(ida, /add list=morosos address="192\.168\.1\.50" comment="Juan Perez"/);
+  cola.encolar(APIKEY, { accion: 'desbloquear', ip: '', nombre: 'Juan Perez' });
+  const vuelta = rscDe();
+  assert.match(vuelta, /find where comment="Juan Perez" and list="morosos"/);
+});
+
+test('PAGO: reactivar con el portal encendido saca de `morosos` y devuelve el bypass', () => {
+  // Camino completo del pago (POST /desbloquear con portal=true):
+  //   address-list `morosos` → sale la IP
+  //   ip-binding            → vuelve el bypass (type=bypassed)
+  cola.encolar(APIKEY, { accion: 'desbloquear', ip: '192.168.1.50', nombre: 'Juan Perez' });
+  cola.encolar(APIKEY, { accion: 'hotspot-desbloquear', ip: '192.168.1.50', nombre: 'Juan Perez' });
+  const rsc = rscDe();
+  assert.match(rsc, /list="morosos"/);
+  assert.match(rsc, /\/ip hotspot ip-binding add address="192\.168\.1\.50" type=bypassed/);
+  assert.doesNotMatch(rsc, /ip-binding remove/, 'el pago nunca deja al cliente cautivo');
+});
+
+
 test('MOROSOS: sin IP válida el bloqueo se descarta (y el VPS responde 400)', () => {
   assert.equal(cola.construirComandos([{ accion: 'bloquear', ip: 'sin-ip', nombre: 'Juan' }]), '');
   assert.equal(

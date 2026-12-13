@@ -69,6 +69,12 @@ node_modules/
 mojibake_detalle.txt
 .continue/
 
+# Basura de trabajo (logs/scripts temporales del build)
+_*.txt
+_*.bak
+.vscode/
+/lib/custom_code/
+
 
 # dataconnect generated files
 .dataconnect

@@ -7,15 +7,21 @@ void main() {
     test('acepta IPs dentro de la subred', () {
       expect(AntenasService.ipEnSubred('10.10.15.10', '10.10.15.0/24'), isTrue);
       expect(AntenasService.ipEnSubred('10.10.15.1', '10.10.15.0/24'), isTrue);
-      expect(AntenasService.ipEnSubred('10.10.15.254', '10.10.15.0/24'), isTrue);
-      expect(AntenasService.ipEnSubred('10.10.16.200', '10.10.16.0/24'), isTrue);
+      expect(
+          AntenasService.ipEnSubred('10.10.15.254', '10.10.15.0/24'), isTrue);
+      expect(
+          AntenasService.ipEnSubred('10.10.16.200', '10.10.16.0/24'), isTrue);
     });
 
     test('rechaza IPs fuera de la subred', () {
-      expect(AntenasService.ipEnSubred('10.10.16.10', '10.10.15.0/24'), isFalse);
-      expect(AntenasService.ipEnSubred('10.10.14.10', '10.10.15.0/24'), isFalse);
-      expect(AntenasService.ipEnSubred('10.11.15.10', '10.10.15.0/24'), isFalse);
-      expect(AntenasService.ipEnSubred('192.168.1.1', '10.10.15.0/24'), isFalse);
+      expect(
+          AntenasService.ipEnSubred('10.10.16.10', '10.10.15.0/24'), isFalse);
+      expect(
+          AntenasService.ipEnSubred('10.10.14.10', '10.10.15.0/24'), isFalse);
+      expect(
+          AntenasService.ipEnSubred('10.11.15.10', '10.10.15.0/24'), isFalse);
+      expect(
+          AntenasService.ipEnSubred('192.168.1.1', '10.10.15.0/24'), isFalse);
     });
 
     test('rechaza entradas inválidas', () {
@@ -63,6 +69,19 @@ void main() {
       expect(cmd, contains('in-interface=wg2'));
       expect(cmd, contains('dst-address=10.10.20.0-10.10.20.255'));
       expect(cmd, contains('to-addresses=192.168.1.0-192.168.1.255'));
+    });
+
+    test('alPrincipio=false omite place-before (lo usa el script generado)',
+        () {
+      final cmd = AntenasService.comandoNetmap(
+        redTunel: '10.10.16.0/24',
+        redLocal: '192.168.1.0/24',
+        alPrincipio: false,
+      );
+      expect(cmd, isNotEmpty);
+      expect(cmd.contains('place-before'), isFalse);
+      expect(cmd, contains('action=netmap'));
+      expect(cmd, endsWith('comment="StarkGo netmap"'));
     });
 
     test('devuelve vacío si alguna red no es IPv4', () {

@@ -83,14 +83,27 @@ class _MikrotikWebViewPageState extends State<MikrotikWebViewPage> {
     _crearWebView();
   }
 
-  /// RouterOS v7 nuevo sirve WebFig en 8085; los antiguos en 80.
-  /// Probamos ambos automáticamente.
+  /// Orden en que se prueba el panel web del router:
+  ///   1. `http://IP`      → servicio `www` (puerto 80, el de fábrica).
+  ///   2. `http://IP:8085` → WebFig alternativo de RouterOS v7.
+  ///   3. `https://IP`     → servicio `www-ssl` (443): muchos MikroTik tienen
+  ///                         `www` apagado y solo publican el panel seguro.
+  /// El certificado self-signed ya se acepta en `onSslAuthError` para IPs
+  /// privadas, así que el paso 3 es seguro.
+  ///
+  /// Antes solo se probaban 80 y 8085: si el router tenía `www` deshabilitado
+  /// (o `www-ssl` en 443) la app mostraba "No se pudo cargar el panel" aunque
+  /// el túnel y el ping al 10.50.50.Y funcionaran.
   List<String> _urlsCandidatas(String ip) {
     final limpio =
         ip.trim().replaceAll(RegExp(r'^https?://'), '').split('/').first;
     if (limpio.isEmpty) return const [];
-    if (limpio.contains(':')) return ['http://$limpio'];
-    return ['http://$limpio', 'http://$limpio:8085'];
+    if (limpio.contains(':')) return ['http://$limpio', 'https://$limpio'];
+    return [
+      'http://$limpio',
+      'http://$limpio:8085',
+      'https://$limpio',
+    ];
   }
 
   void _crearWebView() {

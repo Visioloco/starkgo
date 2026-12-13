@@ -43,20 +43,46 @@ class VpsService {
   }
 
   // ══════════════════════════════════════════════════════════
-  //  GENERAR IP DEL TÚNEL PARA EL MIKROTIK (10.50.50.x)
-  //  Consulta Firestore (config_mikrotik.mikrotikTunelIp + wg_peers.ip)
-  //  y devuelve la primera IP libre del pool 2..250. La .1 (el VPS)
-  //  nunca se asigna y las usadas no se repiten.
+  //  IP DEL TÚNEL DEL MIKROTIK (10.50.50.x)
+  //
+  //  🎯 UNA sola IP por usuario autenticado (uid):
+  //    1. Si `config_mikrotik/{uid}` ya tiene `mikrotikTunelIpAsignada`
+  //       o `mikrotikTunelIp`, se devuelve ESA (no se genera otra).
+  //    2. Solo si no tiene ninguna se busca la primera libre del pool
+  //       2..250 y se guarda en el acto en `mikrotikTunelIpAsignada`.
+  //  La .1 (el VPS) nunca se asigna y las usadas no se repiten.
   // ══════════════════════════════════════════════════════════
   static Future<String?> generarIpTunelMikrotik() async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null) return null;
+    final docRef =
+        FirebaseFirestore.instance.collection(_coleccion).doc(uid);
+
+    // 1) ¿Ya tiene IP? Entonces es ESA, para siempre.
+    try {
+      final propio = await docRef.get();
+      final d = propio.data() ?? const <String, dynamic>{};
+      final fija = (d['mikrotikTunelIpAsignada'] ?? d['mikrotikTunelIp'] ?? '')
+          .toString()
+          .trim();
+      if (fija.startsWith('10.50.50.')) {
+        debugPrint('[VpsService] IP del túnel fija del uid=$uid: $fija');
+        return fija;
+      }
+    } catch (e) {
+      debugPrint('[VpsService] No se pudo leer la IP fija del túnel: $e');
+    }
+
     final usadas = <String>{};
     try {
       // IPs de túnel ya asignadas a MikroTik (campo mikrotikTunelIp).
       final cfg = await FirebaseFirestore.instance.collection(_coleccion).get();
       for (final d in cfg.docs) {
-        final ip = (d.data()['mikrotikTunelIp'] ?? '').toString().trim();
+        final ip = ((d.data()['mikrotikTunelIpAsignada'] ??
+                    d.data()['mikrotikTunelIp']) ??
+                '')
+            .toString()
+            .trim();
         if (ip.startsWith('10.50.50.')) usadas.add(ip);
       }
       // IPs de túnel de los teléfonos registrados en el VPS.
@@ -81,7 +107,18 @@ class VpsService {
     }
     for (int i = 2; i <= 250; i++) {
       final ip = '10.50.50.$i';
-      if (!usadas.contains(ip)) return ip;
+      if (usadas.contains(ip)) continue;
+      // 2) Es la primera vez: se deja AMARRADA al uid antes de devolverla,
+      //    así otra pantalla/dispositivo con la misma cuenta obtiene la misma.
+      try {
+        await docRef.set({
+          'mikrotikTunelIpAsignada': ip,
+          'mikrotikTunelIpAsignadaEn': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
+      } catch (e) {
+        debugPrint('[VpsService] No se pudo fijar la IP del túnel: $e');
+      }
+      return ip;
     }
     return null;
   }
@@ -559,6 +596,12 @@ class VpsService {
         listenPort: (j['listenPort'] as num?)?.toInt() ?? 0,
         endpoint: (j['endpoint'] ?? '').toString(),
         pool: (j['pool'] ?? '').toString(),
+        miIp: _txt(j['miIp']),
+        miPublicKey: _txt(j['miPublicKey']),
+        miPeerEnWg0: j['miPeerEnWg0'] is bool ? j['miPeerEnWg0'] as bool : null,
+        miPeerRegistrado:
+            j['miPeerRegistrado'] is bool ? j['miPeerRegistrado'] as bool : null,
+        redAntenas: _txt(j['redAntenas']),
       );
     } catch (e) {
       debugPrint('[VpsService] /wg/info no disponible: $e');
@@ -764,6 +807,12 @@ class VpsService {
 //  Modelos WireGuard dinámico (VPS hub)
 // ══════════════════════════════════════════════════════════
 
+/// Texto recortado, o `null` si vino vacío/ausente (campos opcionales del VPS).
+String? _txt(dynamic v) {
+  final s = (v ?? '').toString().trim();
+  return s.isEmpty ? null : s;
+}
+
 /// Respuesta de GET /wg/info.
 class WgInfoVps {
   const WgInfoVps({
@@ -771,12 +820,40 @@ class WgInfoVps {
     required this.listenPort,
     required this.endpoint,
     required this.pool,
+    this.miIp,
+    this.miPublicKey,
+    this.miPeerEnWg0,
+    this.miPeerRegistrado,
+    this.redAntenas,
   });
 
   final String serverPublicKey;
   final int listenPort;
   final String endpoint; // host:puerto (ej: 5.161.88.42:1234)
   final String pool; // ej: 10.50.50
+
+  /// IP del túnel que el VPS tiene registrada para ESTA cuenta (v3.0).
+  final String? miIp;
+
+  /// PublicKey del peer registrado en el VPS (v3.0).
+  final String? miPublicKey;
+
+  /// ¿El peer está aplicado en la interfaz viva de wg0? (v3.0)
+  /// `false` = el VPS lo perdió (hay que re-registrar) · `null` = sin peer.
+  final bool? miPeerEnWg0;
+
+  /// ¿La cuenta tiene algún peer en `wg_peers`? (v3.0)
+  /// `false` = no hay peer registrado → hay que darlo de alta · `null` = sin dato.
+  final bool? miPeerRegistrado;
+
+  /// Subred de antenas de la cuenta (10.10.x.0/24) (v3.0).
+  final String? redAntenas;
+
+  /// El VPS tiene una IP para esta cuenta y no es la que tenemos guardada.
+  bool get ipDesfasada {
+    final ip = (miIp ?? '').trim();
+    return ip.isNotEmpty;
+  }
 }
 
 /// Respuesta de POST /wg/register.

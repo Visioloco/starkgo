@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import 'package:stark_go/services/antenas_service.dart';
+import 'package:stark_go/services/mikrotik_tunel_script.dart';
 import 'package:stark_go/services/vps_service.dart';
 
 // ══════════════════════════════════════════════════════════════
@@ -57,6 +58,16 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
   /// true si el MikroTik usa NAT (netmap) para traducir la subred del túnel.
   bool _usarNetmap = false;
 
+  /// AllowedIPs del peer en el VPS (vpn_config.allowedIps).
+  String _allowedIps = '';
+
+  /// Keepalive del peer en segundos (vpn_config.persistentKeepalive).
+  int _keepalive = MikrotikTunelScript.keepaliveDefecto;
+
+  /// Private Key de wg1 si quedó guardada (config_mikrotik.mikrotikPrivateKey).
+  /// Normalmente está vacía: el router generó el par en Winbox.
+  String _privateKeyWg1 = '';
+
   @override
   void initState() {
     super.initState();
@@ -78,6 +89,10 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
           _address = (d['address'] ?? '').toString().trim();
           _redAntenas = (d['redAntenas'] ?? '').toString().trim();
           _endpoint = (d['endpoint'] ?? '5.161.88.42:1234').toString().trim();
+          _allowedIps = (d['allowedIps'] ?? '').toString().trim();
+          _keepalive = int.tryParse(
+                  (d['persistentKeepalive'] ?? '').toString().trim()) ??
+              MikrotikTunelScript.keepaliveDefecto;
         });
       }
       // IP del túnel del MikroTik (config_mikrotik/{uid}).
@@ -88,7 +103,13 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
       if (cfg.exists && mounted) {
         final d = cfg.data() as Map<String, dynamic>;
         setState(() {
-          _mikrotikTunelIp = (d['mikrotikTunelIp'] ?? '').toString().trim();
+          // `mikrotikTunelIpAsignada` es la IP fija de la cuenta (la escribe la
+          // app una sola vez); `mikrotikTunelIp` queda por compatibilidad.
+          _mikrotikTunelIp =
+              (d['mikrotikTunelIpAsignada'] ?? d['mikrotikTunelIp'] ?? '')
+                  .toString()
+                  .trim();
+          _privateKeyWg1 = (d['mikrotikPrivateKey'] ?? '').toString().trim();
           _subredLocal = (d['subredLocal'] ?? '').toString().trim();
           _ipLocal = (d['ipLocal'] ?? '').toString().trim();
           _usarNetmap = (d['usarNetmap'] ?? false) == true;
@@ -104,8 +125,29 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
     }
   }
 
+  /// Script de RouterOS para wg1 armado solo con datos de Firestore.
+  ///
+  /// Es idempotente y NO agrega `/ip route` hacia la red local: la red de
+  /// antenas es local al MikroTik (ruta conectada) y la ruta del túnel la
+  /// tiene el VPS.
+  MikrotikTunelScriptResultado _scriptMikrotik() {
+    return MikrotikTunelScript.generar(MikrotikTunelDatos(
+      redAntenas: _redAntenas,
+      ipTunel: _mikrotikTunelIp,
+      publicKeyVps: _serverPubKey,
+      endpoint: _endpoint,
+      privateKeyWg1: _privateKeyWg1,
+      allowedIps: _allowedIps,
+      redLocal: _subredLocal,
+      keepalive: _keepalive,
+      usarNetmap: _usarNetmap,
+    ));
+  }
+
   @override
   Widget build(BuildContext context) {
+    // Script + advertencias con los datos actuales de Firestore.
+    final guia = _scriptMikrotik();
     return Scaffold(
       backgroundColor: _C.surfaceDim,
       body: SafeArea(
@@ -183,7 +225,7 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
                             '5) Endpoint Address: pegá la IP del endpoint (5.161.88.42).\n'
                             '6) Endpoint Port: 1234\n'
                             '7) Allowed Address: escribí 10.50.50.0/24 (es la red del túnel).\n'
-                            '8) Persistent Keepalive: 10\n'
+                            '8) Persistent Keepalive: $_keepalive\n'
                             '9) Clic en OK.\n\n'
                             'Si el peer queda en estado running ya está conectado al servidor.',
                         null),
@@ -192,7 +234,7 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
                         4,
                         _usarNetmap
                             ? 'Traducir tu red con netmap (IP → Firewall → NAT) ⭐'
-                            : 'Ruta hacia tu subred de antenas (IP → Routes) ⭐',
+                            : 'Tu subred de antenas (NO hace falta ruta) ⭐',
                         _usarNetmap
                             ? 'Estás en MODO NETMAP ✅ — tu red local '
                                 '(${_subredLocal.isEmpty ? 'ej. 192.168.1.0/24' : _subredLocal}) puede ser igual '
@@ -207,17 +249,20 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
                                 'se abre por el túnel como '
                                 '${_redAntenas.isEmpty ? '10.10.15' : _redAntenas.split('/').first.split('.').take(3).join('.')}.20'
                                 ' — misma última octeta, todos los puertos (http, https, ssh).'
-                            : 'Le dice al MikroTik hacia dónde mandar el tráfico de tus antenas por el túnel.\n'
-                                '1) Menú izquierdo → IP → Routes.\n'
-                                '2) Clic en (+) → New Route.\n'
-                                '3) Dst. Address: pegá tu SUBRED DE ANTENAS (está en Tus datos, ej: '
-                                '${_redAntenas.isEmpty ? '10.10.15.0/24' : _redAntenas}).\n'
-                                '4) Gateway: seleccioná wg1.\n'
-                                '5) Clic en OK.\n\n'
-                                '💡 ¿Tus antenas están en tu propia red (ej: 192.168.x.x) y otra empresa usa '
-                                'la misma? Entonces NO uses esta ruta: en Configurar VPN → "Tu red local" '
-                                'activá el switch "Uso NAT (netmap)" y volvé a esta guía: te va a dar el '
-                                'comando netmap exacto (así varias empresas pueden repetir 192.168.1.1).',
+                            : 'No agregues ninguna ruta a mano: la red de antenas es tu red '
+                                'LOCAL y el MikroTik ya la tiene conectada. El túnel NO '
+                                'necesita una ruta hacia tu propia LAN (mandarla por wg1 '
+                                'cortaría la red).\n'
+                                '1) Comprobá que en IP → Addresses esté la IP del túnel con /24 '
+                                '(paso 2): eso crea sola la ruta conectada a '
+                                '${_redAntenas.isEmpty ? '10.10.15.0/24' : _redAntenas}.\n'
+                                '2) Si tenés una ruta vieja hacia esa misma red con Gateway wg1, '
+                                'borrala.\n'
+                                '3) La ruta hacia el túnel y hacia las demás empresas la tiene '
+                                'el VPS, no tu router.\n\n'
+                                '💡 ¿Tus antenas están en otra red (ej: 192.168.x.x) y otra '
+                                'empresa usa la misma? Activá el switch "Uso NAT (netmap)" en '
+                                'Configurar VPN → "Tu red local" y volvé: te da el comando exacto.',
                         _usarNetmap
                             ? AntenasService.comandoNetmap(
                                 redTunel: _redAntenas.isEmpty
@@ -237,7 +282,7 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
                             '2) Clic en (+) y agregá esta PRIMERA regla:\n'
                             '   · Chain: input\n'
                             '   · Protocol: udp\n'
-                            '   · Dst. Port: 1234\n'
+                            '   · Dst. Port: ${MikrotikTunelScript.listenPort} (listen-port de wg1)\n'
                             '   · Action: accept\n'
                             '3) Clic en OK.\n'
                             '4) Agregá la SEGUNDA regla (otro +):\n'
@@ -271,7 +316,8 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
                         'Activar la VPN en la app (teléfono)',
                         '1) Iniciá sesión en la app.\n'
                             '2) Menú → VPN · Antenas → ⚙️ Configurar.\n'
-                            '3) Tocá Generar claves y luego Registrar en el VPS (te asigna tu IP y subred automáticamente).\n'
+                            '3) Tocá Generar claves (UNA sola vez: cuando ya hay claves el botón desaparece) '
+                            'y luego Registrar en el VPS (te asigna tu IP y subred automáticamente; esa IP queda fija para tu cuenta).\n'
                             '4) Guardá y activá el switch → debe quedar Conectado.\n'
                             '5) Ahora tocá una antena para abrir su pantalla de airOS.',
                         null),
@@ -279,19 +325,13 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
                         context,
                         8,
                         '¿Preferís terminal? (opcional)',
-                        'Si usás New Terminal en vez de Winbox, pegá todo el script de una vez. '
-                            'Tus datos ya están completados abajo:',
-                        '/interface wireguard add name=wg1 listen-port=13231\n'
-                            '# IP del túnel de TU MikroTik (la generó la app en Configurar VPN)\n'
-                            '/ip address add address=${_mikrotikTunelIp.isEmpty ? '10.50.50.X/24' : '${_mikrotikTunelIp}/24'} interface=wg1\n'
-                            '/interface wireguard peers add interface=wg1 \\\n'
-                            '  public-key="${_serverPubKey.isEmpty ? '<PUBLIC_KEY_DEL_VPS>' : _serverPubKey}" \\\n'
-                            '  endpoint-address=${_endpoint.split(':').first} endpoint-port=${_endpoint.split(':').length > 1 ? _endpoint.split(':')[1] : '1234'} \\\n'
-                            '  allowed-address=10.50.50.0/24 persistent-keepalive=10s\n'
-                            '/ip route add dst-address=${_redAntenas.isEmpty ? '10.10.15.0/24' : _redAntenas} gateway=wg1\n'
-                            '/ip firewall filter add chain=input protocol=udp dst-port=1234 action=accept\n'
-                            '/ip firewall filter add chain=input connection-state=established,related action=accept\n'
-                            '/ip firewall filter add chain=input in-interface=wg1 action=accept'),
+                        'Si usás New Terminal en vez de Winbox, pegá todo el script de una '
+                            'vez. Tus datos ya están completados abajo y es idempotente: '
+                            'podés volver a pegarlo sin duplicar nada.\n'
+                            'No agrega ninguna ruta: tu red de antenas es LOCAL y el '
+                            'MikroTik ya la tiene conectada.',
+                        guia.script,
+                        advertencias: guia.advertencias),
                     _paso(
                         context,
                         9,
@@ -305,16 +345,23 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
                             '❌ Si dice que no responde, mirá la tarjeta "Errores comunes" del final.',
                         null),
                     const SizedBox(height: 6),
-                    _banner(
-                      icon: Icons.language_rounded,
-                      color: _C.primary,
-                      title: 'WebFig del MikroTik (panel web)',
-                      subtitle:
-                          'Para abrir el MikroTik por navegador o desde la app (botón MikroTik '
-                          'en VPN · Antenas), deja WebFig en el puerto 80. RouterOS nuevo trae '
-                          'WebFig en 8085, así que en el MikroTik ejecuta: '
-                          '/ip service set www port=80. Después entrás con http://<IP> del router.',
-                    ),
+                    _paso(
+                        context,
+                        10,
+                        'Abrir el panel del router (una sola vez)',
+                        'El túnel puede estar Conectado y el ping contestar, pero si '
+                            'WebFig o la API están apagados la app NO abre el panel '
+                            '(la conexión se rechaza). Pegá este bloque completo en '
+                            'WinBox → New Terminal (un solo Ctrl+V): habilita WebFig '
+                            'en 80 y 443 y la API en 8728 y 8729, dejando entrar sólo '
+                            'al túnel'
+                            '${_subredLocal.isEmpty ? ' (y a tu red local cuando la declares)' : ' y a tu red local ($_subredLocal)'}.\n'
+                            'Es idempotente: podés volver a pegarlo sin duplicar nada.',
+                        [
+                          '# WebFig (80/443) + API (8728/8729) abiertos al túnel',
+                          ...MikrotikTunelScript.comandosServicios(
+                              redLocal: _subredLocal),
+                        ].join('\n')),
                     _banner(
                       icon: Icons.shield_outlined,
                       color: _C.accent,
@@ -333,7 +380,9 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
                       subtitle:
                           'Cuando tocás "Registrar en el VPS", la app envía tu clave pública '
                           'y el servidor te asigna al momento tu IP del túnel (10.50.50.x) y tu '
-                          'subred de antenas (10.10.x) — sin hacer nada manual. Lo único manual '
+                          'subred de antenas (10.10.x) — sin hacer nada manual. Esa IP y esa '
+                          'subred quedan FIJAS para tu cuenta: si reinstalás o cambiás de '
+                          'equipo, el servidor te devuelve la misma. Lo único manual '
                           'es el MikroTik: su Public Key se da de alta UNA sola vez en el servidor '
                           '(paso 6). Si vos administrás el VPS la agregás vos; si el servidor lo '
                           'maneja otra persona, se la enviás a esa persona junto con tu subred.',
@@ -352,7 +401,7 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
                           '• El VPS te dice «esa subred ya está en uso por otra empresa» → es que otra '
                           'empresa declaró tu misma subred: activá el modo netmap (paso 4) y listo.\n'
                           '• Tus antenas están en 192.168.x.x (tu red real) → activá el modo netmap; '
-                          'no agregues la ruta del paso 4.\n'
+                          'no agregues ninguna ruta hacia tu red local.\n'
                           '• Abre la antena de OTRO cliente → nunca puentees capa 2 entre sitios ni metas '
                           'un 192.168.1.0/24 en las rutas del VPS.',
                     ),
@@ -364,7 +413,7 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
                           'Túnel conectado + MikroTik dado de alta + antenas en tu subred. '
                           'Antes de dar por cerrado el trabajo, tocá el botón de "probar" en una antena '
                           '(paso 9): si dice ✅ podés abrir todas. Los pasos que más se olvidan son el 2 '
-                          '(IP en Addresses) y el 4 (ruta o regla netmap). Cualquier duda, contactá al administrador.',
+                          '(IP en Addresses) y el 4 (regla netmap cuando corresponde). Cualquier duda, contactá al administrador.',
                     ),
                     const SizedBox(height: 24),
                   ],
@@ -476,12 +525,12 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
           _datoCopiable(
             'IP del túnel del MIKROTIK → va en IP → Addresses (paso 2)',
             _mikrotikTunelIp.isEmpty
-                ? 'Generala en Configuración MikroTik (botón "Generar IP del túnel")'
+                ? 'Generala en Configuración MikroTik (botón "Generar IP del túnel" · una sola vez, después queda fija)'
                 : _mikrotikTunelIp,
             color: _C.primary,
           ),
           _datoCopiable(
-            'Subred de antenas que expone el túnel (va en IP → Routes, paso 4)',
+            'Subred de antenas que expone el túnel (NO va en una ruta: es tu red local · paso 4)',
             _redAntenas.isEmpty ? '10.10.15.0/24' : _redAntenas,
             color: _C.accent,
           ),
@@ -575,7 +624,8 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
 
   // ── Un paso numerado (con bloque de código opcional) ──────────
   Widget _paso(BuildContext context, int numero, String titulo,
-      String descripcion, String? codigo) {
+      String descripcion, String? codigo,
+      {List<String> advertencias = const []}) {
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.all(14),
@@ -625,6 +675,10 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
               ),
             ],
           ),
+          if (advertencias.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            _avisos(advertencias),
+          ],
           if (codigo != null) ...[
             const SizedBox(height: 10),
             _bloqueCodigo(context, codigo),
@@ -671,6 +725,30 @@ class _GuiaVpnPageState extends State<GuiaVpnPage> {
               child: Icon(Icons.copy_rounded, color: Colors.white38, size: 16),
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  // ── Lista de advertencias del script ──────────────────────────
+  Widget _avisos(List<String> advertencias) {
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: _C.warning.withOpacity(0.08),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: _C.warning.withOpacity(0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (final a in advertencias)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: Text(a,
+                  style: GoogleFonts.spaceGrotesk(
+                      color: _C.textPri, fontSize: 10.5, height: 1.4)),
+            ),
         ],
       ),
     );

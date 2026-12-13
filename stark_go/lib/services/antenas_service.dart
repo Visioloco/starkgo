@@ -104,7 +104,8 @@ class AntenaModel {
   static String? _campo(Map<String, dynamic> d, List<String> claves) {
     for (final k in claves) {
       final v = d[k];
-      if (v != null && v.toString().trim().isNotEmpty) return v.toString().trim();
+      if (v != null && v.toString().trim().isNotEmpty)
+        return v.toString().trim();
     }
     return null;
   }
@@ -237,10 +238,16 @@ class AntenasService {
   /// ⚠️ RouterOS exige que `to-addresses` sea la **red completa** (`.0`–`.255`):
   /// con el rango de hosts (`.1`–`.254`) devuelve
   /// *"failure: netmap action requires to-address be whole network"*.
+  ///
+  /// [alPrincipio] agrega `place-before=0` para que la regla quede arriba de
+  /// las demás NAT al pegarla a mano. El script generado lo pone en `false`
+  /// y sube la regla con `move` (así también funciona si la tabla NAT está
+  /// vacía, donde `place-before` puede fallar).
   static String comandoNetmap({
     required String redTunel,
     required String redLocal,
     String interfaz = 'wg1',
+    bool alPrincipio = true,
   }) {
     final t = redTunel.split('/').first.trim().split('.');
     final l = redLocal.split('/').first.trim().split('.');
@@ -249,8 +256,8 @@ class AntenasService {
     final lBase = '${l[0]}.${l[1]}.${l[2]}';
     return '/ip firewall nat add chain=dstnat in-interface=$interfaz '
         'dst-address=$tBase.0-$tBase.255 action=netmap '
-        'to-addresses=$lBase.0-$lBase.255 place-before=0 '
-        'comment="StarkGo netmap"';
+        'to-addresses=$lBase.0-$lBase.255 '
+        '${alPrincipio ? 'place-before=0 ' : ''}comment="StarkGo netmap"';
   }
 
   /// Prueba si un equipo responde por HTTP/HTTPS (se usa con el túnel arriba).
@@ -273,7 +280,10 @@ class AntenasService {
       try {
         final code = await _getSimple(url, timeout);
         return PruebaConexion(
-            ok: true, detalle: 'respondió en ${Uri.parse(url).host}:${Uri.parse(url).port}', http: code);
+            ok: true,
+            detalle:
+                'respondió en ${Uri.parse(url).host}:${Uri.parse(url).port}',
+            http: code);
       } catch (e) {
         // Certificado autofirmado (típico airOS): respondió a nivel TLS.
         if (_esErrorTls(e)) {
@@ -289,11 +299,14 @@ class AntenasService {
       try {
         final code = await _getSimple(url, const Duration(seconds: 3));
         return PruebaConexion(
-            ok: true, detalle: 'respondió en $host:${Uri.parse(url).port}', http: code);
+            ok: true,
+            detalle: 'respondió en $host:${Uri.parse(url).port}',
+            http: code);
       } catch (e) {
         if (_esErrorTls(e)) {
           return const PruebaConexion(
-              ok: true, detalle: 'respondió por HTTPS (certificado autofirmado)');
+              ok: true,
+              detalle: 'respondió por HTTPS (certificado autofirmado)');
         }
       }
     }
@@ -346,7 +359,8 @@ class AntenasService {
             .where((a) => a.ip.isNotEmpty)
             .toList());
 
-    return Rx.combineLatest2(clientesStream, sectorialesStream, (clientes, sectoriales) {
+    return Rx.combineLatest2(clientesStream, sectorialesStream,
+        (clientes, sectoriales) {
       final lista = [...clientes, ...sectoriales];
       lista.sort((a, b) {
         final cmp = a.nombre.toLowerCase().compareTo(b.nombre.toLowerCase());
@@ -377,20 +391,26 @@ class AntenasService {
       'estado': estado,
       if (marca != null && marca.trim().isNotEmpty) 'marca': marca.trim(),
       if (modelo != null && modelo.trim().isNotEmpty) 'modelo': modelo.trim(),
-      if (usuario != null && usuario.trim().isNotEmpty) 'usuarioatn': usuario.trim(),
+      if (usuario != null && usuario.trim().isNotEmpty)
+        'usuarioatn': usuario.trim(),
       if (clave != null && clave.trim().isNotEmpty) 'claveatn': clave.trim(),
       if (notas != null && notas.trim().isNotEmpty) 'notas': notas.trim(),
       'actualizadoEn': FieldValue.serverTimestamp(),
     };
     final ref = docId != null
-        ? FirebaseFirestore.instance.collection(_coleccionSectoriales).doc(docId)
+        ? FirebaseFirestore.instance
+            .collection(_coleccionSectoriales)
+            .doc(docId)
         : FirebaseFirestore.instance.collection(_coleccionSectoriales).doc();
     await ref.set(payload, SetOptions(merge: true));
   }
 
   /// Elimina un sectorial de la colección `sectoriales`.
   static Future<void> eliminarSectorial(String docId) async {
-    await FirebaseFirestore.instance.collection(_coleccionSectoriales).doc(docId).delete();
+    await FirebaseFirestore.instance
+        .collection(_coleccionSectoriales)
+        .doc(docId)
+        .delete();
   }
 
   /// Devuelve la próxima IP libre dentro de la subred de antenas del usuario
@@ -425,7 +445,8 @@ class AntenasService {
           .doc(uid)
           .get();
       if (cfg.exists) {
-        final address = (cfg.data()?['address'] ?? '').toString(); // ej: 10.50.50.6/32
+        final address =
+            (cfg.data()?['address'] ?? '').toString(); // ej: 10.50.50.6/32
         final ip = address.split('/').first.trim();
         if (ipEnSubred(ip, cidr)) usadas.add(ip);
       }
@@ -440,4 +461,3 @@ class AntenasService {
     return null;
   }
 }
-

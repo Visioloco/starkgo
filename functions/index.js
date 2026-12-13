@@ -19,6 +19,27 @@ app.use(
 // ePayco notifica por `application/x-www-form-urlencoded` (igual que la
 // mayoría de pasarelas colombianas), así que hay que parsear ese formato.
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+// Los lotes de reparación se pegan como texto (CSV del panel de ePayco), así
+// que también se acepta `text/plain`: con esto `req.body` llega como string.
+app.use(express.text({ type: ['text/plain', 'text/csv'], limit: '2mb' }));
+// ── Traza del asistente ──────────────────────────────────────────────
+// La app muestra "No se pudo conectar con el servidor de StarkGo" ante
+// CUALQUIER fallo de red (servidor caído, puerto cerrado, firewall, timeout),
+// sin decir cuál. Con estas dos líneas se sabe en `pm2 logs` si la petición
+// LLEGÓ al VPS:
+//   · aparece "[Asistente] →"      → la red está bien; el problema es interno
+//   · NO aparece nada              → la petición nunca llegó (puerto/firewall)
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/asistente')) return next();
+  const t0 = Date.now();
+  console.log(
+    `[Asistente] → ${req.method} ${req.originalUrl} · ip=${req.ip || '?'}`
+  );
+  res.on('finish', () => {
+    console.log(`[Asistente] ← ${res.statusCode} · ${Date.now() - t0} ms`);
+  });
+  next();
+});
 
 // ═══════════════════════════════════════════════════════════
 //  COLA DE COMANDOS RouterOS (Simple Queues / morosos / bindings / PPPoE)
@@ -230,11 +251,24 @@ app.post('/desbloquear', async (req, res) => {
   const valida = await validarApikey(apikey);
   if (!valida) return res.status(401).json({ error: 'No autorizado' });
   if (!nombre) return res.status(400).json({ error: 'Faltan datos' });
+  // El pago SIEMPRE tiene que sacar al cliente de `morosos`. Si la app no
+  // manda IP (campo "IP antena" vacío, o el DHCP de la antena le cambió la
+  // IP después del corte), el comando igual se encola: `cola.js` borra por
+  // `comment=` con el mismo nombre con el que se hizo el corte.
   encolar(apikey, { accion: 'desbloquear', ip, nombre });
   // Portal de pago opcional: restaura el bypass del hotspot para ese IP.
-  if (portal === true || portal === 'true')
-    encolar(apikey, { accion: 'hotspot-desbloquear', ip, nombre });
-  console.log(`[${String(apikey).substring(0,12)}] DESBLOQUEAR: ${nombre}`);
+  // Sin IP no hay a quién devolvérselo, pero el corte de `morosos` ya salió,
+  // así que no se rechaza la petición: sólo se avisa en el log.
+  if (portal === true || portal === 'true') {
+    if (esIpValida(ip)) encolar(apikey, { accion: 'hotspot-desbloquear', ip, nombre });
+    else
+      console.log(
+        `[${String(apikey).substring(0,12)}] DESBLOQUEAR: ${nombre} sin IP antena, bypass del hotspot NO restaurado`
+      );
+  }
+  console.log(
+    `[${String(apikey).substring(0,12)}] DESBLOQUEAR: ${nombre} (${_rosIp(ip) || 'sin IP'})${portal === true || portal === 'true' ? ' + portal' : ''}`
+  );
   res.json({ ok: true });
 });
 
@@ -314,7 +348,7 @@ app.post('/pppoe-eliminar', async (req, res) => {
 app.get('/', (req, res) => {
   const { pendientes: resumen, vuelo } = resumenColas();
   res.json({
-    status: 'StarkGo API v2.8',
+    status: 'StarkGo API v3.0',
     // Marcador de despliegue: si acá NO aparecen los endpoints de WireGuard,
     // el VPS sigue con la versión vieja de index.js (falta subirla/reiniciar).
     endpoints_wireguard: [
@@ -343,10 +377,320 @@ app.get('/', (req, res) => {
     // (falta subirlo y reiniciar) y el botón "Eliminar" de la lista de
     // operadores va a fallar con 404.
     endpoints_admin: ['/admin/eliminar-operador'],
+    // Marcador de despliegue de ePAYCO (31/10/2026): si acá no aparece
+    // `/epayco/reconciliar`, el VPS sigue con un index.js viejo: los pagos en
+    // efectivo acreditados tarde y los reversos del panel de ePayco NO se
+    // concilian (ver EPAYCO_INSTRUCCIONES.md → §6.c).
+    endpoints_epayco: [
+      '/epayco/crear-orden',
+      '/epayco/estado',
+      '/epayco/verificar',
+      '/epayco/reparar',
+      '/epayco/reconciliar',
+      '/epayco/config',
+      '/epayco/diag',
+    ],
+    asistente_instalado: Boolean(asistente),
+    // Marcador de despliegue del ASISTENTE IA: si acá no aparece
+    // `/asistente`, el VPS sigue con un index.js viejo y el chat de
+    // ayuda de la app va a responder 404 (ver ASISTENTE_IA.md).
+    endpoints_ia: ['/asistente', '/asistente/estado'],
     colas_activas: resumen,
     colas_en_vuelo: vuelo,
     cola_ttl_segundos: Math.round(COLA_TTL_MS / 1000),
   });
+});
+
+// ═══════════════════════════════════════════════════════════
+//  ASISTENTE IA (DeepSeek) — chat de ayuda DENTRO de la app
+//
+//  La app NO lleva la clave de DeepSeek: manda la pregunta acá y este
+//  servidor la reenvía al modelo con el prompt de sistema de
+//  `./asistente.js` (todo el mapa de funciones de StarkGo).
+//
+//  Ventajas de hacerlo así:
+//    · la API key no se puede sacar del APK,
+//    · se puede enseñar/actualizar al asistente sin publicar la app,
+//    · se controla el gasto (tope de preguntas por cuenta y minuto).
+//
+//  Configuración en el VPS (ver ASISTENTE_IA.md):
+//      export DEEPSEEK_API_KEY=sk-...
+//      pm2 restart starkgo
+//  Variables opcionales:
+//      DEEPSEEK_MODELO       (def. deepseek-flash)
+//      DEEPSEEK_URL          (def. https://api.deepseek.com/chat/completions)
+//      DEEPSEEK_TIMEOUT_MS   (def. 45000)
+//      ASISTENTE_MAX_POR_MIN (def. 20 preguntas por cuenta y minuto)
+//      ASISTENTE_TTL_SEG     (def. 60: cada cuánto se relee Firestore)
+// ═══════════════════════════════════════════════════════════
+//  CARGA DEFENSIVA de ./asistente.js
+//
+//  Si ese archivo falta, quedó a medias o es una versión vieja (sin
+//  `normalizarClaveDeApi`), un `require` normal tira abajo TODO el
+//  proceso: pagos, VPN, vouchers, cola… dejan de responder y la app
+//  dice "No se pudo conectar con el servidor".
+//  Así, en el peor caso, sólo el asistente queda apagado (503).
+// ═══════════════════════════════════════════════════════════
+function cargarAsistente() {
+  const requeridas = [
+    'construirMensajes',
+    'extraerRespuesta',
+    'crearLimitador',
+    'contextoDeCuenta',
+    'normalizarClaveDeApi',
+    'configDesdeFirestore',
+  ];
+  let mod = null;
+  try {
+    mod = require('./asistente');
+  } catch (e) {
+    console.error(
+      '[Asistente] ⚠️ No se pudo cargar ./asistente.js ' +
+        '(subí functions/asistente.js junto a index.js):',
+      e && e.message
+    );
+    return null;
+  }
+  const faltan = requeridas.filter((f) => typeof mod[f] !== 'function');
+  if (faltan.length) {
+    console.error(
+      `[Asistente] ⚠️ asistente.js está incompleto (falta ${faltan.join(
+        ', '
+      )}): subí la versión nueva de functions/asistente.js.`
+    );
+    return null;
+  }
+  return mod;
+}
+const asistente = cargarAsistente();
+// ── Clave y ajustes del asistente ─────────────────────────────
+//  FUENTE DE VERDAD: Firestore → `config_ia/asistente`
+//  (se cambia desde la consola de Firebase y se aplica en ~60 s,
+//   sin entrar al VPS ni reiniciar pm2):
+//      deepseekApiKey   "sk-..."                 ← la clave
+//      activo           true | false             ← false apaga el chat
+//      modelo           "deepseek-flash"         (o "deepseek-v4-pro")
+//      limitePorMinuto  20                       (por cuenta y minuto)
+//
+//  RESPALDO (si el documento no existe o no tiene clave):
+//   1) export DEEPSEEK_API_KEY=sk-...  + pm2 restart starkgo --update-env
+//   2) o "DEEPSEEK_API_KEY": "sk-..." en functions/credenciales.local.json
+//      (ese archivo está en .gitignore; este index.js SÍ va a git).
+//  ⚠️ `credencial()` recibe el NOMBRE de la variable, NO la clave.
+const DEEPSEEK_URL =
+  process.env.DEEPSEEK_URL || 'https://api.deepseek.com/chat/completions';
+// `Number(env)` puede ser NaN si en el VPS quedó un valor basura: en ese caso
+// se usan los valores por defecto (un NaN en setTimeout abortaría al instante
+// y un NaN en la caché haría consultar Firestore en cada mensaje).
+const DEEPSEEK_TIMEOUT_MS = Math.max(
+  1000,
+  Number(process.env.DEEPSEEK_TIMEOUT_MS) || 45000
+);
+// Cada cuánto se relee `config_ia/asistente` (por defecto 60 s).
+const ASISTENTE_TTL_MS =
+  Math.max(5, Number(process.env.ASISTENTE_TTL_SEG) || 60) * 1000;
+const ASISTENTE_MAX_DEF = Math.max(
+  1,
+  Number(process.env.ASISTENTE_MAX_POR_MIN) || 20
+);
+const ASISTENTE_MODELO_DEF = process.env.DEEPSEEK_MODELO || 'deepseek-flash';
+
+// Config en uso (mutable: se refresca desde Firestore cada ASISTENTE_TTL_MS).
+let configAsistente = {
+  clave: asistente
+    ? asistente.normalizarClaveDeApi(credencial('DEEPSEEK_API_KEY'))
+    : '',
+  modelo: ASISTENTE_MODELO_DEF,
+  activo: true,
+  limitePorMinuto: ASISTENTE_MAX_DEF,
+  fuente: 'entorno',
+};
+// 0 = todavía no se leyó → la primera petición ya consulta Firestore.
+let configAsistenteLeida = 0;
+
+// Lee `config_ia/asistente` y deja `configAsistente` actualizado.
+// Si Firestore falla (sin red, permisos, documento raro) se sigue usando el
+// respaldo del entorno y se reintenta 15 s después: el chat no se cae por esto.
+async function refrescarConfigAsistente({ forzar = false } = {}) {
+  if (!asistente) return configAsistente;
+  if (!forzar && Date.now() - configAsistenteLeida < ASISTENTE_TTL_MS) {
+    return configAsistente;
+  }
+  try {
+    const doc = await db.collection('config_ia').doc('asistente').get();
+    configAsistente = asistente.configDesdeFirestore(
+      doc.exists ? doc.data() : null,
+      {
+        clave: credencial('DEEPSEEK_API_KEY'),
+        modelo: ASISTENTE_MODELO_DEF,
+        limitePorMinuto: ASISTENTE_MAX_DEF,
+      }
+    );
+    configAsistenteLeida = Date.now();
+    if (forzar) {
+      // La clave NUNCA se escribe en el log: sólo si está o no.
+      console.log(
+        '[Asistente] config · fuente=%s · modelo=%s · activo=%s · clave=%s · limite=%s/min',
+        configAsistente.fuente,
+        configAsistente.modelo,
+        configAsistente.activo,
+        configAsistente.clave ? 'sí' : 'NO',
+        configAsistente.limitePorMinuto
+      );
+    }
+  } catch (e) {
+    console.error(
+      '[Asistente] No pude leer config_ia/asistente (uso respaldo):',
+      e && e.message
+    );
+    // Reintenta en 15 s (o antes si el TTL configurado es más corto).
+    configAsistenteLeida = Date.now() - Math.max(ASISTENTE_TTL_MS - 15000, 0);
+  }
+  return configAsistente;
+}
+// Se lee al arrancar: si algo falta, queda dicho en el log de pm2.
+refrescarConfigAsistente({ forzar: true });
+
+// Tope de preguntas por cuenta. Si desde Firestore cambian `limitePorMinuto`
+// se rearma el limitador (perder el conteo es aceptable: sólo pasa cuando el
+// operador cambia el valor a mano).
+// Sin asistente.js no hay limitador: el endpoint corta con 503 antes de usarlo.
+let limiteAsistente = asistente
+  ? asistente.crearLimitador({ max: ASISTENTE_MAX_DEF, ventanaMs: 60 * 1000 })
+  : null;
+let limiteAsistenteMax = ASISTENTE_MAX_DEF;
+function limitadorAsistente(max) {
+  if (!limiteAsistente) return null;
+  const tope = Number(max) > 0 ? Math.floor(Number(max)) : ASISTENTE_MAX_DEF;
+  if (tope !== limiteAsistenteMax) {
+    limiteAsistente = asistente.crearLimitador({
+      max: tope,
+      ventanaMs: 60 * 1000,
+    });
+    limiteAsistenteMax = tope;
+    console.log(`[Asistente] límite por minuto = ${tope}`);
+  }
+  return limiteAsistente;
+}
+
+// Estado del asistente (la app lo usa para no mostrar el chat si no
+// está configurado en el VPS). No expone nada sensible.
+app.get('/asistente/estado', async (req, res) => {
+  const cfg = await refrescarConfigAsistente();
+  res.json({
+    instalado: Boolean(asistente),
+    // Nombre con el que se presenta el chat: "Zeus" (asistente.js → NOMBRE).
+    nombre: (asistente && asistente.NOMBRE) || 'Zeus',
+    activo: Boolean(asistente) && cfg.activo && cfg.clave.length > 0,
+    modelo: cfg.modelo,
+    // 'firestore' = config_ia/asistente · 'entorno' = variable de entorno o
+    // credenciales.local.json. Sirve para saber de dónde salió la clave.
+    fuente: cfg.fuente,
+    limitePorMinuto: cfg.limitePorMinuto,
+  });
+});
+
+app.post('/asistente', async (req, res) => {
+  const { apikey, mensaje, historial, contexto } = req.body || {};
+  const valida = await validarApikey(apikey);
+  if (!valida) return res.status(401).json({ error: 'No autorizado' });
+  if (!asistente) {
+    return res.status(503).json({
+      error:
+        'Este servidor no tiene el asistente instalado (falta functions/asistente.js).',
+    });
+  }
+  // Config vigente: Firestore (config_ia/asistente) o, si no hay, el entorno.
+  const cfg = await refrescarConfigAsistente();
+  if (!cfg.activo) {
+    return res.status(503).json({
+      error:
+        'El asistente está desactivado por el operador (config_ia/asistente → activo=false).',
+    });
+  }
+  if (!cfg.clave) {
+    return res.status(503).json({
+      error:
+        'El asistente todavía no está activado: falta la clave de DeepSeek (config_ia/asistente → deepseekApiKey).',
+    });
+  }
+  // Arma system + historial + pregunta (y valida que haya mensaje).
+  const mensajes = asistente.construirMensajes({ mensaje, historial, contexto });
+  if (!mensajes) return res.status(400).json({ error: 'Falta la pregunta' });
+  const limitador = limitadorAsistente(cfg.limitePorMinuto);
+  if (limitador && !limitador.permitir(apikey)) {
+    return res.status(429).json({
+      error: 'Demasiadas preguntas seguidas. Espera un minuto y vuelve a intentar.',
+    });
+  }
+
+  const ctrl = new AbortController();
+  const temporizador = setTimeout(() => ctrl.abort(), DEEPSEEK_TIMEOUT_MS);
+  try {
+    const resp = await fetch(DEEPSEEK_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.clave}`,
+      },
+      body: JSON.stringify({
+        model: cfg.modelo,
+        messages: mensajes,
+        temperature: 0.3,
+        max_tokens: 700,
+        stream: false,
+      }),
+      signal: ctrl.signal,
+    });
+    const cuerpo = await resp.text();
+    if (!resp.ok) {
+      console.error(`[Asistente] DeepSeek HTTP ${resp.status}: ${cuerpo.slice(0, 300)}`);
+      // Errores que el operador puede resolver: se le dice qué hacer.
+      if (resp.status === 401 || resp.status === 403) {
+        return res.status(502).json({
+          error:
+            'La clave de DeepSeek no es válida o fue revocada (revisá config_ia/asistente → deepseekApiKey).',
+        });
+      }
+      if (resp.status === 402) {
+        return res.status(502).json({
+          error: 'La cuenta de DeepSeek no tiene saldo. Recargala en platform.deepseek.com.',
+        });
+      }
+      if (resp.status === 429) {
+        return res.status(429).json({
+          error: 'DeepSeek está limitando las consultas. Espera unos segundos.',
+        });
+      }
+      return res.status(502).json({
+        error: `El asistente no respondió (HTTP ${resp.status})`,
+      });
+    }
+    let json = {};
+    try {
+      json = JSON.parse(cuerpo);
+    } catch (e) {
+      console.error('[Asistente] Respuesta no es JSON:', cuerpo.slice(0, 200));
+    }
+    const respuesta = asistente.extraerRespuesta(json);
+    if (!respuesta) {
+      return res.status(502).json({ error: 'El asistente devolvió una respuesta vacía.' });
+    }
+    console.log(
+      `[Asistente] ok · cuenta=${String(apikey).substring(0, 12)} · ${respuesta.length} caracteres`
+    );
+    res.json({ ok: true, respuesta, modelo: cfg.modelo });
+  } catch (e) {
+    const abortado = e && e.name === 'AbortError';
+    console.error('[Asistente] Error:', e && e.message);
+    res.status(abortado ? 504 : 502).json({
+      error: abortado
+        ? 'El asistente tardó demasiado. Intenta de nuevo.'
+        : 'No se pudo contactar al asistente.',
+    });
+  } finally {
+    clearTimeout(temporizador);
+  }
 });
 
 // ═══════════════════════════════════════════════════════════
@@ -1157,6 +1501,16 @@ let EPAYCO_CFG = {
   montoMax: EPAYCO_MONTO_MAX,
   checkoutUrl: EPAYCO_CHECKOUT_URL,
   firmaObligatoria: aBool(process.env.EPAYCO_FIRMA_OBLIGATORIA),
+  // ¿Se corta la membresía sola si ePayco informa que el cobro se reversó o se
+  // anuló? Por defecto NO (false): primero se marca la orden como REVERSADO y
+  // soporte decide. Se prende desde `config_pagos/epayco` → `revertirAuto: true`.
+  revertirAuto: aBool(process.env.EPAYCO_REVERTIR_AUTO),
+  // Conciliación periódica contra la API (activa/reversa cobros que ePayco no
+  // notificó por webhook). Apagable con `config_pagos/epayco.conciliarAuto=false`.
+  conciliarAuto:
+    process.env.EPAYCO_CONCILIAR_AUTO === undefined
+      ? true
+      : aBool(process.env.EPAYCO_CONCILIAR_AUTO),
 };
 let epaycoCfgLeido = 0;
 
@@ -1198,8 +1552,68 @@ function epaycoFirmaOk(cfg, d) {
 }
 
 // ¿La transacción quedó APROBADA? (1 = aceptada · 3 = pendiente)
-const epaycoAprobada = (codigo) => String(codigo || '').trim() === '1';
-const epaycoPendiente = (codigo) => String(codigo || '').trim() === '3';
+// La lógica pura vive en `./epayco_estado.js` (con tests: npm test).
+//
+// ⚠️ CARGA DEFENSIVA. Subir `index.js` sin `epayco_estado.js` tiraba TODO el
+// servidor con "Cannot find module './epayco_estado'" (comprobado en el VPS:
+// 101 reinicios y el puerto 3000 muerto → la app decía "no se pudo conectar
+// con el servidor" en TODAS las pantallas). Una dependencia de más no puede
+// dejar sin servicio a todos los clientes: si falta, se usa esta copia.
+let esAprobada, esPendiente, estadoFinal, esReverso, paresFacturaRef;
+try {
+  ({ esAprobada, esPendiente, estadoFinal, esReverso, paresFacturaRef } = require('./epayco_estado'));
+} catch (e) {
+  console.error(
+    '[EPAYCO] ⚠️ No pude cargar ./epayco_estado.js (subilo junto a index.js): ' +
+      'uso la copia interna.',
+    e && e.message
+  );
+  const normCod = (v) => String(v == null ? '' : v).trim();
+  const codigosMalos = ['2', '4', '6'];
+  esAprobada = (codigo) => normCod(codigo) === '1';
+  esPendiente = (codigo) => normCod(codigo) === '3';
+  estadoFinal = (estadoPrevio, codigo) => {
+    const previo = normCod(estadoPrevio).toUpperCase();
+    if (previo === 'REVERSADO') return 'REVERSADO';
+    const nuevo = esAprobada(codigo)
+      ? 'PAGADO'
+      : esPendiente(codigo)
+        ? 'PENDIENTE'
+        : 'RECHAZADO';
+    if (nuevo === 'PENDIENTE' && previo === 'PAGADO') return 'PAGADO';
+    return nuevo;
+  };
+  esReverso = (estadoApi, codigo) =>
+    /revers|anulad|refund|devol|rechaz|fallid|declinad|cancel|void/i.test(
+      normCod(estadoApi)
+    ) || codigosMalos.includes(normCod(codigo));
+  // Misma regla que el módulo: factura SG-XXXXXX-XXXXXXXX + el número más
+  // largo de la línea como ref_payco.
+  paresFacturaRef = (texto) => {
+    const re = /SG-[A-Za-z0-9]{6}-[A-Za-z0-9]{8}/gi;
+    const salida = [];
+    const yaEsta = new Set();
+    for (const linea of normCod(texto).split(/\r?\n/)) {
+      const facturas = normCod(linea).match(re);
+      if (!facturas || !facturas.length) continue;
+      const numeros = (normCod(linea).replace(re, ' ').match(/\d{3,}/g) || []).filter(
+        (n) => n.length >= 6
+      );
+      if (!numeros.length) continue;
+      const ref = numeros.slice().sort((a, b) => b.length - a.length)[0];
+      // Mismo criterio que el módulo: se respeta el caso del ID (Firestore
+      // distingue mayúsculas) y sólo se usa en mayúsculas para deduplicar.
+      const factura = normCod(facturas[0]);
+      const clave = factura.toUpperCase();
+      if (yaEsta.has(clave)) continue;
+      yaEsta.add(clave);
+      salida.push({ factura, ref });
+    }
+    return salida;
+  };
+}
+const epaycoAprobada = (codigo) => esAprobada(codigo);
+const epaycoPendiente = (codigo) => esPendiente(codigo);
 
 // Tope de ePayco EN COP **para la app**.
 //
@@ -1378,9 +1792,13 @@ async function refrescarConfigEpayco({ forzar = false } = {}) {
         forzar: aBool(process.env.EPAYCO_FORZAR),
         montoMax: EPAYCO_MONTO_MAX,
         firmaObligatoria: aBool(process.env.EPAYCO_FIRMA_OBLIGATORIA),
+        revertirAuto: aBool(process.env.EPAYCO_REVERTIR_AUTO),
+        conciliarAuto: true,
         nota:
           'produccion=false → botón OCULTO en la app · true → VISIBLE. modo: test|live (decide si se cobra de verdad). ' +
-          'paises=lista blanca (vacía = todos) · excluirPaises=lista negra (vacía = TODOS, incluida Colombia; poné CO para ocultarlo en Colombia).',
+          'paises=lista blanca (vacía = todos) · excluirPaises=lista negra (vacía = TODOS, incluida Colombia; poné CO para ocultarlo en Colombia). ' +
+          'revertirAuto=true → si ePayco informa un reverso/anulación, se corta la membresía sola. ' +
+          'conciliarAuto=false → apaga la conciliación periódica contra la API de ePayco.',
         actualizado: admin.firestore.Timestamp.now(),
       };
       await ref.set(base, { merge: true });
@@ -1417,6 +1835,11 @@ async function refrescarConfigEpayco({ forzar = false } = {}) {
         d.firmaObligatoria === undefined
           ? aBool(process.env.EPAYCO_FIRMA_OBLIGATORIA)
           : aBool(d.firmaObligatoria),
+      revertirAuto:
+        d.revertirAuto === undefined
+          ? aBool(process.env.EPAYCO_REVERTIR_AUTO)
+          : aBool(d.revertirAuto),
+      conciliarAuto: d.conciliarAuto === undefined ? true : aBool(d.conciliarAuto),
     };
     epaycoCfgLeido = Date.now();
     await publicarEspejoPasarelas();
@@ -1437,23 +1860,36 @@ function epaycoIdInvoice(uid) {
 // `datos` = lo que manda ePayco (respuesta del navegador o confirmación).
 // Devuelve true si quedó activa (o ya lo estaba) y false si no aplica.
 async function epaycoActivarTransaccion(datos, cfg, origen) {
-  const idInvoice = String(datos.x_id_invoice || '').trim();
-  const refPayco = String(datos.x_ref_payco || '').trim();
+  // ⚠️ ¿POR QUÉ `x_extra3`?
+  //   Cuando el cliente vuelve del checkout, ePayco muchas veces SÓLO manda
+  //   `?ref_payco=<id>` (sin `x_id_invoice`). Sin la factura no se puede saber
+  //   de quién es el cobro y el pago quedaba "perdido" en la app. Por eso el
+  //   checkout viaja con `extra3 = <factura>` (ver `/epayco/checkout`): así la
+  //   factura vuelve SIEMPRE, aunque ePayco no repita `x_id_invoice`.
+  const idInvoice = String(datos.x_id_invoice || datos.x_extra3 || '').trim();
+  const refPayco = String(datos.x_ref_payco || datos.ref_payco || '').trim();
   const codigo = String(datos.x_cod_response || '').trim();
 
   // uid / planId: primero en la orden guardada; si no, en x_extra1/x_extra2.
   let uid = String(datos.x_extra1 || '').trim();
   let planId = String(datos.x_extra2 || '').trim();
   let monto = Number(datos.x_amount || 0);
+  let estadoActual = '';
   if (idInvoice) {
     const snap = await db.collection('epayco_ordenes').doc(idInvoice).get();
     if (snap.exists) {
       const o = snap.data() || {};
+      estadoActual = String(o.estado || '').trim().toUpperCase();
       uid = uid || o.uid || '';
       planId = planId || o.planId || '';
       monto = monto || Number(o.monto || 0);
     }
   }
+
+  // Estado nuevo. Los reintentos de ePayco pueden llegar desordenados: un
+  // "pendiente" (3) atrasado NO puede deshacer un cobro ya PAGADO (y un cobro
+  // REVERSADO no revive). La regla vive en `./epayco_estado.js`.
+  const estadoNuevo = estadoFinal(estadoActual, codigo);
 
   // Guardamos SIEMPRE lo que respondió ePayco (sirve de auditoría).
   const datosOrden = {
@@ -1461,12 +1897,8 @@ async function epaycoActivarTransaccion(datos, cfg, origen) {
     refPayco: refPayco || null,
     transaccionId: String(datos.x_transaction_id || '') || null,
     // Estado legible para soporte (en `epayco_ordenes/<factura>`):
-    // PAGADO · PENDIENTE · RECHAZADO
-    estado: epaycoAprobada(codigo)
-      ? 'PAGADO'
-      : epaycoPendiente(codigo)
-        ? 'PENDIENTE'
-        : 'RECHAZADO',
+    // PAGADO · PENDIENTE · RECHAZADO (y REVERSADO desde la conciliación)
+    estado: estadoNuevo,
     codResponse: codigo || null,
     respuesta: String(datos.x_response || '') || null,
     motivo: String(datos.x_response_reason_text || '') || null,
@@ -1537,6 +1969,13 @@ function buscarClaveEnJson(obj, nombres, profundidad = 3) {
 // Verificado contra la API (21/09/2026): existe y responde 200.
 // Sirve para no depender del webhook de confirmación: si el cliente pagó y la
 // notificación no llegó, igual sabemos que está aprobada.
+/// ⚠️ CONTRATO IMPORTANTE: devuelve
+///   · `null`  → **no sé** (la API no contestó / error HTTP / llaves malas).
+///   · objeto  → ePayco contestó: `ok=true` sólo si la transacción está
+///               APROBADA, y `ok=false` si existe pero NO está aprobada
+///               (pendiente, rechazada o reversada).
+/// La diferencia importa: un `null` NO prueba que el pago esté mal (puede ser
+/// un corte de red), mientras que `ok=false` sí es una respuesta de ePayco.
 async function epaycoConsultarEstado(refPayco) {
   if (!refPayco) return null;
   const token = await epaycoLogin();
@@ -1551,6 +1990,13 @@ async function epaycoConsultarEstado(refPayco) {
   } catch (_) {
     json = null;
   }
+  if (!resp.ok) {
+    // 401/403/404/500… = la API no nos dijo nada útil sobre el cobro.
+    console.warn(
+      `[EPAYCO] transaction/detail ${refPayco} → HTTP ${resp.status}: ${txt.slice(0, 200)}`
+    );
+    return null;
+  }
   if (!json) return null;
   const j = json.data && typeof json.data === 'object' ? json.data : json;
   const codigo = String(
@@ -1561,10 +2007,29 @@ async function epaycoConsultarEstado(refPayco) {
   ).trim();
   const ok =
     codigo === '1' || /aceptad|aprobad|exitos|paid|complet/i.test(estado);
+  // ePayco contesta `success:false` cuando la ref NO existe en la cuenta
+  // ("referencePayco invalid"), y eso NO es lo mismo que "existe pero está
+  // pendiente": para soporte (reparar un cobro) la diferencia es todo.
+  const errorApi =
+    json.success === false
+      ? String(
+          json.textResponse ||
+            (Array.isArray(j.errores) && j.errores[0]
+              ? j.errores[0].errorMessage || j.errores[0].codError
+              : '') ||
+            ''
+        ).trim()
+      : '';
+  // ¿ePayco la marcó como cobro de PRUEBA? (sirve para distinguir un pago real)
+  const testRequest = String(
+    buscarClaveEnJson(j, ['x_test_request', 'test_request']) ?? ''
+  ).trim();
   return {
     ok,
     codigo: codigo || (ok ? '1' : ''),
     estado,
+    errorApi,
+    testRequest,
     idInvoice: String(buscarClaveEnJson(j, ['x_id_invoice', 'id_invoice', 'invoice']) ?? ''),
     refPayco: String(buscarClaveEnJson(j, ['x_ref_payco', 'ref_payco', 'referencepayco']) ?? refPayco),
     transaccionId: String(buscarClaveEnJson(j, ['x_transaction_id', 'transaction_id']) ?? ''),
@@ -1574,6 +2039,78 @@ async function epaycoConsultarEstado(refPayco) {
     email: String(buscarClaveEnJson(j, ['x_customer_email', 'customer_email', 'email']) ?? ''),
     crudo: json,
   };
+}
+
+// ── ¿El cobro SIGUE aprobado en ePayco? (reversos / anulaciones) ──
+// ePayco NO avisa por webhook cuando una transacción se reversa o se anula
+// desde su panel (y en el panel de pruebas se puede "actualizar" o "remover"
+// sin que llegue ninguna notificación), así que el estado local se contrasta
+// contra la API:
+//   · 'ok'         → sigue aprobada.
+//   · 'reversado'  → ePayco dice que YA NO está aprobada → la orden se marca
+//                    REVERSADO y, si `revertirAuto` está prendido, se corta la
+//                    membresía (`activo:false` + `pagoReversado`).
+//   · 'desconocido'→ la API no contestó o no fue concluyente: NO se toca nada.
+async function epaycoRevisarVigencia(factura, orden, cfg, ttlMs) {
+  const o = orden || {};
+  const refPayco = String(o.refPayco || '').trim();
+  if (!refPayco) return 'desconocido';
+  let det = null;
+  try {
+    det = await conCache(`epayco-vig:${refPayco}`, ttlMs || 120000, () =>
+      epaycoConsultarEstado(refPayco)
+    );
+  } catch (e) {
+    return 'desconocido';
+  }
+  if (!det) return 'desconocido';
+  if (det.ok) return 'ok';
+
+  // Sólo se da por reversado si ePayco lo dice EXPLÍCITAMENTE: un estado vacío
+  // no alcanza (podría ser una respuesta incompleta de la API).
+  const estadoApi = String(det.estado || '').trim();
+  const codigo = String(det.codigo || '').trim();
+  if (!esReverso(estadoApi, codigo)) return 'desconocido';
+
+  const ahora = admin.firestore.Timestamp.now();
+  await db.collection('epayco_ordenes').doc(factura).set(
+    {
+      estado: 'REVERSADO',
+      estadoEpayco: estadoApi || null,
+      codResponse: codigo || null,
+      reversadoEn: ahora,
+      reversadoDetectadoPor: 'conciliacion',
+    },
+    { merge: true }
+  );
+  console.log(
+    `[EPAYCO] ⚠️ ${factura} estaba PAGADO pero ePayco ahora informa ` +
+      `"${estadoApi || codigo}" → REVERSADO`
+  );
+
+  if (cfg && cfg.revertirAuto && o.uid) {
+    await db
+      .collection('user')
+      .doc(String(o.uid))
+      .set(
+        {
+          activo: false,
+          pagoReversado: true,
+          pagoReversadoEn: ahora,
+          pagoReversadoFactura: factura,
+        },
+        { merge: true }
+      );
+    console.log(
+      `[EPAYCO] ⛔ uid=${o.uid} quedó inactivo por el reverso de ${factura} (revertirAuto=true)`
+    );
+  } else {
+    console.warn(
+      `[EPAYCO] El reverso de ${factura} (uid=${o.uid || '?'}) NO corta la membresía: ` +
+        'poné `revertirAuto: true` en config_pagos/epayco si querés que se corte sola.'
+    );
+  }
+  return 'reversado';
 }
 
 // ── Pagos de ePayco ya ACREDITADOS de un usuario (activa lo que falte) ──
@@ -1590,15 +2127,29 @@ async function epaycoConsultarEstado(refPayco) {
 async function epaycoVerificarPagos(uidFiltro, planFiltro) {
   const activados = [];
   const yaActivos = [];
-  if (!uidFiltro) return { activados, yaActivos };
+  const reversados = [];
+  if (!uidFiltro) return { activados, yaActivos, reversados };
+  // ⚠️ Sin `orderBy` (para no exigir un índice compuesto) Firestore devuelve
+  // los documentos en orden de ID: `SG-<uid>-<base36 del tiempo>` crece con el
+  // tiempo, así que con `limit(25)` se quedaban AFUERA justo los pagos MÁS
+  // NUEVOS, que son los que el cliente está reclamando. Se traen 50 y se
+  // ordenan en memoria (más nuevos primero), como en `paypalVerificarPagos`.
   const snap = await db
     .collection('epayco_ordenes')
     .where('uid', '==', String(uidFiltro))
-    .limit(25)
+    .limit(50)
     .get();
+  const docs = snap.docs
+    .slice()
+    .sort(
+      (a, b) =>
+        (fechaAMs(b.data().creadoEn) || fechaAMs(b.data().actualizadoEn)) -
+        (fechaAMs(a.data().creadoEn) || fechaAMs(a.data().actualizadoEn))
+    );
   const cfg = await refrescarConfigEpayco();
   let consultas = 0; // para no golpear la API de ePayco si hay muchas órdenes
-  for (const d of snap.docs) {
+  let revisiones = 0; // ídem, para el control de reversos (cobros ya pagados)
+  for (const d of docs) {
     const o = d.data() || {};
     const factura = d.id;
     // El espejo de idempotencia (`pago_<ref>`) no es una orden de compra.
@@ -1669,6 +2220,20 @@ async function epaycoVerificarPagos(uidFiltro, planFiltro) {
         console.warn(`[EPAYCO] No pude leer el perfil de ${uidFiltro}:`, e.message);
       }
       if (aplicada) {
+        // ⚠️ Además de "ya está aplicada", se controla que el cobro SIGA
+        // aprobado: si en el panel de ePayco se reversó o se anuló, acá queda
+        // marcado (antes la orden decía PAGADO para siempre). Sólo se revisan
+        // órdenes recientes y con un tope de consultas por llamada.
+        const creadoMs = fechaAMs(o.creadoEn) || fechaAMs(o.activadoEn);
+        const reciente = creadoMs > 0 && Date.now() - creadoMs < 45 * 24 * 3600 * 1000;
+        if (refPayco && reciente && revisiones < 2) {
+          revisiones++;
+          const vig = await epaycoRevisarVigencia(factura, o, cfg, 300000);
+          if (vig === 'reversado') {
+            reversados.push({ factura, planId, refPayco });
+            continue;
+          }
+        }
         yaActivos.push({ factura, planId, refPayco: refPayco || null });
         continue;
       }
@@ -1701,7 +2266,7 @@ async function epaycoVerificarPagos(uidFiltro, planFiltro) {
       yaActivos.push({ factura, planId, refPayco: refPayco || null });
     }
   }
-  return { activados, yaActivos };
+  return { activados, yaActivos, reversados };
 }
 
 // ── POST /epayco/crear-orden — devuelve la URL del checkout hospedado ──
@@ -1810,6 +2375,27 @@ app.get('/epayco/checkout', async (req, res) => {
       return res.redirect('starkgo://pago/exitoso');
     }
 
+    // 📌 Deja constancia de que el cliente ABRIÓ el checkout.
+    // Sin este dato, cuando un cobro no vuelve es imposible saber si el cliente
+    // nunca llegó a ePayco (WebView en blanco / sin internet) o si llegó, pagó
+    // y ePayco nunca redirigió ni mandó la confirmación. Con esto,
+    // `/epayco/diag` → `resumenOrdenes` lo distingue en un segundo.
+    if (factura) {
+      db.collection('epayco_ordenes')
+        .doc(factura)
+        .set(
+          {
+            checkoutAbiertoEn: admin.firestore.Timestamp.now(),
+            checkoutAbiertoVeces: admin.firestore.FieldValue.increment(1),
+            checkoutAbiertoModo: cfg.modo,
+          },
+          { merge: true }
+        )
+        .catch((e) =>
+          console.warn('[EPAYCO] No pude anotar la apertura del checkout:', e.message)
+        );
+    }
+
     const datos = {
       name: 'StarkGo',
       description: (orden && orden.plan) || 'Plan StarkGo',
@@ -1824,8 +2410,27 @@ app.get('/epayco/checkout', async (req, res) => {
       response: `${EPAYCO_VPS}/epayco/respuesta`,
       confirmation: `${EPAYCO_VPS}/epayco/confirmacion`,
       methodconfirmation: 'POST',
+      // ⚠️ uid / planId / factura viajan como `extra1/2/3` y vuelven en la
+      // respuesta del navegador y en la confirmación (x_extra1/x_extra2/
+      // x_extra3). Sin esto, cuando ePayco devuelve SÓLO `ref_payco` no hay
+      // forma de saber a quién acreditarle el pago (y el cobro se perdía).
+      extra1: String((orden && orden.uid) || ''),
+      extra2: String((orden && orden.planId) || ''),
+      extra3: String(factura || ''),
     };
 
+    // ⚠️ ¿POR QUÉ ESTA PÁGINA TIENE "RED DE SEGURIDAD"?
+    //    Si ePayco rechaza el cobro (llaves de prueba en modo live, moneda no
+    //    habilitada, cuenta sin producción, etc.) la SPA de ePayco se queda
+    //    muda: NO redirige a `/epayco/respuesta` y NO manda `/epayco/confirmacion`.
+    //    Resultado: el cliente queda atrapado en el WebView ("pagó y se quedó
+    //    ahí") y la orden queda `CREADA` para siempre. Por eso ahora:
+    //      · hay un enlace "Volver a la app" que se pinta ANTES de llamar a
+    //        ePayco, así que está ahí si el checkout no abre, si el cliente lo
+    //        cierra o si vuelve a esta página,
+    //      · a los 20s sin checkout en pantalla se muestra un aviso claro,
+    //      · si el cliente cierra el pago en ePayco (`onClosed`) se vuelve solo,
+    //      · en modo pruebas se avisa en pantalla que el cobro NO es real.
     const pagina = `<!doctype html>
 <html lang="es">
 <head>
@@ -1837,13 +2442,21 @@ app.get('/epayco/checkout', async (req, res) => {
        display:flex;min-height:100vh;align-items:center;justify-content:center;text-align:center}
   .caja{padding:24px;max-width:520px}
   .chico{font-size:13px;opacity:.65;margin-top:6px}
+  .pruebas{background:#78350F;color:#FDE68A;border-radius:10px;padding:8px 12px;
+           font-size:12px;margin:0 0 14px}
+  .aviso{background:#7F1D1D;color:#FEE2E2;border-radius:12px;padding:10px 14px;
+         font-size:13px;margin-top:14px;text-align:left;display:none}
+  .pie{margin-top:18px;font-size:13px;line-height:1.9}
   a{color:#00C6AE}
 </style>
 </head>
 <body>
 <div class="caja">
+  ${cfg.modo === 'live' ? '' : '<p class="pruebas">⚠️ MODO DE PRUEBAS: este cobro NO es real (no se cobra dinero).</p>'}
   <p id="msg">Abriendo el checkout de ePayco…</p>
   <p class="chico" id="detalle"></p>
+  <div class="aviso" id="aviso"></div>
+  <div class="pie" id="pie"></div>
 </div>
 <script src="https://checkout.epayco.co/checkout.js"></script>
 <script>
@@ -1851,26 +2464,69 @@ app.get('/epayco/checkout', async (req, res) => {
   var KEY = ${JSON.stringify(cfg.publicKey || '')};
   var TEST = ${cfg.modo === 'live' ? 'false' : 'true'};
   var DATOS = ${JSON.stringify(datos)};
-  function aviso(html) { document.getElementById('msg').innerHTML = html; }
-  function detalle(html) { document.getElementById('detalle').innerHTML = html; }
-  var VOLVER = '<br><br><a href="starkgo://pago/pendiente">Volver a la app</a>';
+  var FACTURA = ${JSON.stringify(factura || '')};
+  var huboError = false;
+  function msg(t) { document.getElementById('msg').textContent = t; }
+  function detalle(t) { document.getElementById('detalle').textContent = t; }
+  function aviso(t) {
+    var a = document.getElementById('aviso');
+    a.textContent = t;
+    a.style.display = 'block';
+  }
+  // Salida SIEMPRE disponible: aunque ePayco no cargue, el cliente puede volver
+  // y desde la pantalla de "pago pendiente" tocar "Verificar estado".
+  document.getElementById('pie').innerHTML =
+    '<a href="starkgo://pago/pendiente">Volver a la app</a><br>' +
+    '<span class="chico">¿Ya pagaste? Volvé y tocá "Verificar estado".</span>';
+  detalle(DATOS.description + ' · ' + DATOS.amount + ' ' + DATOS.currency +
+          (FACTURA ? (' · ' + FACTURA) : ''));
   function error(d) {
     console.error('[StarkGo] checkout:', d);
-    aviso('No se pudo abrir el checkout de ePayco. Intenta de nuevo.' + VOLVER);
+    huboError = true;
+    msg('No pudimos abrir el pago con ePayco.');
+    aviso('Cerrá esta ventana y volvé a intentarlo desde la app. ' +
+          'Si vuelve a pasar, escríbenos por WhatsApp con la factura ' + FACTURA + '.');
   }
-  detalle(DATOS.description + ' · ' + DATOS.amount + ' ' + DATOS.currency);
   if (!window.ePayco || !ePayco.checkout || typeof ePayco.checkout.configure !== 'function') {
     return error('checkout.js no cargó');
   }
   try {
+    // Si el cliente cierra el pago en ePayco, volvemos a la app (antes quedaba
+    // mirando la pantalla de ePayco sin entender qué pasó).
+    if (typeof ePayco.checkout.onClosed === 'function') {
+      try {
+        ePayco.checkout.onClosed(function () {
+          // 2,5s de margen: si el pago salió bien, ePayco redirige a
+          // /epayco/respuesta y ese redirect gana la carrera; si el cliente
+          // cerró sin pagar, volvemos a la app igual.
+          setTimeout(function () { window.location.href = 'starkgo://pago/pendiente'; }, 2500);
+        });
+      } catch (e) {}
+    }
     // Flujo CLÁSICO (V1): la clave va en configure() y los datos en open().
     var handler = ePayco.checkout.configure({ key: KEY, test: TEST });
     if (!handler || typeof handler.open !== 'function') return error('sin handler');
+    msg('Completá el pago en la ventana de ePayco');
     var p = handler.open(DATOS);
-    if (p && typeof p.catch === 'function') p.catch(function (e) { error(e && e.message); });
+    if (p && typeof p.catch === 'function') p.catch(function (e) { error((e && e.message) || 'error'); });
   } catch (e) {
-    error(e && e.message);
+    error((e && e.message) || 'excepcion');
   }
+  // Red de seguridad: si a los 20s el checkout de ePayco no pintó NADA en la
+  // página (ni iframe ni overlay) y tampoco hubo error explícito, avisamos y
+  // dejamos el enlace de salida a la vista. Antes esta pantalla se quedaba
+  // muda para siempre.
+  setTimeout(function () {
+    if (huboError) return;
+    var pintado = document.querySelector('iframe, .epayco-modal, #epayco_checkout') ||
+                  document.body.getAttribute('data-epayco-abierto') === '1';
+    if (!pintado) {
+      aviso('El checkout de ePayco no terminó de cargar. Podés reintentar desde ' +
+            'la app o tocar "Volver a la app" y después "Verificar estado".');
+    }
+    detalle('Pago: ' + DATOS.amount + ' ' + DATOS.currency + (FACTURA ? (' · ' + FACTURA) : '') +
+            '. Si ya pagaste y la app no se actualizó, tocá "Volver a la app".');
+  }, 20000);
 })();
 </script>
 </body>
@@ -1900,12 +2556,48 @@ app.get('/epayco/respuesta', async (req, res) => {
 
     // (1) Postback completo (trae x_cod_response): se activa al instante.
     if (codigo) {
-      if (!epaycoFirmaOk(cfg, d)) {
+      const firmaOk = epaycoFirmaOk(cfg, d);
+      if (!firmaOk) {
         console.warn(
           '[EPAYCO] ⚠️ La firma de la respuesta no coincide con la esperada. ' +
             'Revisá que las llaves del VPS sean las de la MISMA cuenta de ePayco.'
         );
         if (cfg.firmaObligatoria) return res.redirect('starkgo://pago/fallido');
+      }
+      // 🔒 OJO: esta URL la puede abrir cualquiera (`?x_cod_response=1&
+      //    x_id_invoice=<su factura>`) y regalarse una membresía. Si dice
+      //    APROBADA y la firma no valida, se contrasta con la API de ePayco
+      //    antes de activar. Si no hay cómo probarlo → queda PENDIENTE (el
+      //    webhook firmado, o "Verificar estado", la activan cuando corresponda).
+      if (epaycoAprobada(codigo) && !firmaOk) {
+        let apiOk = false;
+        if (ref) {
+          try {
+            const det = await epaycoConsultarEstado(ref);
+            apiOk = !!(det && det.ok);
+          } catch (e) {
+            console.warn(`[EPAYCO] No pude verificar ${ref} con la API:`, e.message);
+          }
+        }
+        if (!apiOk) {
+          console.warn(
+            '[EPAYCO] ⛔ /respuesta dice APROBADO pero sin firma válida ni ' +
+              'confirmación de la API → NO se activa (queda pendiente).'
+          );
+          // Se guarda la referencia igual, para que "Verificar estado" pueda
+          // reconsultar la pasarela más tarde.
+          const facturaResp = String(d.x_extra3 || d.x_id_invoice || '').trim();
+          if (facturaResp && ref) {
+            await db
+              .collection('epayco_ordenes')
+              .doc(facturaResp)
+              .set(
+                { refPayco: ref, actualizadoEn: admin.firestore.Timestamp.now() },
+                { merge: true }
+              );
+          }
+          return res.redirect('starkgo://pago/pendiente');
+        }
       }
       // Se guarda siempre (auditoría); se activa sólo si fue aceptada.
       await epaycoActivarTransaccion(d, cfg, 'respuesta');
@@ -1919,60 +2611,80 @@ app.get('/epayco/respuesta', async (req, res) => {
     //     Ahora, si tenemos la referencia, le preguntamos a ePayco el estado
     //     REAL de la transacción y activamos si ya está aprobada → la app ve el
     //     éxito al volver, sin depender de la confirmación.
-    const orden = await epaycoBuscarOrdenPorRef(ref);
+    const idInvHint = String(d.x_extra3 || d.x_id_invoice || '').trim();
+    let orden = await epaycoBuscarOrdenPorRef(ref);
+    let facturaOrden = idInvHint;
+    if (idInvHint) {
+      const od = await db.collection('epayco_ordenes').doc(idInvHint).get();
+      if (od.exists) orden = orden || od.data() || null;
+    }
+    if (!facturaOrden && orden) facturaOrden = String(orden.idInvoice || '').trim();
     let estado = String((orden && orden.estado) || '').toUpperCase();
     if (orden) {
-      console.log(`[EPAYCO] ref=${ref} → orden en estado ${estado || '(sin estado)'}`);
+      console.log(`[EPAYCO] ref=${ref} factura=${facturaOrden || '-'} → orden en estado ${estado || '(sin estado)'}`);
     } else {
-      console.log(`[EPAYCO] ref=${ref} todavía sin confirmación registrada`);
+      console.log(`[EPAYCO] ref=${ref} factura=${facturaOrden || '-'} todavía sin confirmación registrada`);
     }
 
-    if (estado !== 'PAGADO' && ref) {
+    // Estado REAL en ePayco (sólo si hace falta y sabemos la factura).
+    let det = null;
+    let codigoApi = '';
+    if (facturaOrden && ref && estado !== 'PAGADO') {
       try {
-        const det = await epaycoConsultarEstado(ref);
-        if (det && det.ok) {
-          console.log(`[EPAYCO] ref=${ref} → consulta APROBADA (${det.estado || det.codigo})`);
-          const idInv = det.idInvoice || String(d.x_id_invoice || '');
-          const activo = await epaycoActivarTransaccion(
-            {
-              x_id_invoice: idInv,
-              x_ref_payco: det.refPayco || ref,
-              x_cod_response: det.codigo || '1',
-              x_transaction_id: det.transaccionId || '',
-              x_amount: det.monto || '',
-              x_currency_code: det.moneda || '',
-              x_franchise: det.franquicia || '',
-              x_customer_email: det.email || '',
-            },
-            cfg,
-            'consulta'
+        det = await epaycoConsultarEstado(ref);
+        if (det) {
+          codigoApi = det.ok ? det.codigo || '1' : det.codigo || '3';
+          console.log(
+            `[EPAYCO] ref=${ref} → ePayco dice: ${det.estado || '(sin estado)'} ` +
+              `cod=${codigoApi || '(sin cod)'}`
           );
-          // ⚠️ No alcanza con que ePayco diga "aprobada": si no pudimos
-          // identificar la orden (o ya estaba activada) confirmamos con la
-          // orden guardada antes de decirle "exitoso" al cliente.
-          let yaEstaba = false;
-          if (!activo && idInv) {
-            const od = await db.collection('epayco_ordenes').doc(idInv).get();
-            yaEstaba = od.exists && od.data().activado === true;
-          }
-          if (activo || yaEstaba) {
-            estado = 'PAGADO';
-          } else {
-            console.warn(
-              `[EPAYCO] ref=${ref} está aprobada pero no pude activarla ` +
-                `(factura=${idInv || 'sin factura'}). Revisá /epayco/reparar?factura=…`
-            );
-          }
-        } else if (det && det.estado) {
-          console.log(`[EPAYCO] ref=${ref} → consulta: ${det.estado} (no aprobada)`);
-          estado = estado || det.estado.toUpperCase();
+          if (!det.ok && det.estado) estado = det.estado.toUpperCase();
+        } else {
+          console.log(`[EPAYCO] ref=${ref} → no pude consultar el estado (sigo sin datos)`);
         }
       } catch (e) {
         console.warn(`[EPAYCO] No pude consultar ${ref}:`, e.message);
       }
     }
 
-    const estadoNorm = /rechaz|fallid|declinad|cancel/i.test(estado) ? 'RECHAZADO' : estado;
+    // Se guarda SIEMPRE (así queda `refPayco` en la orden y, si el pago en
+    // efectivo se acredita horas después, "Verificar estado" puede volver a
+    // consultarlo) y se activa sólo si está aprobada.
+    if (facturaOrden && ref) {
+      const activo = await epaycoActivarTransaccion(
+        {
+          x_id_invoice: facturaOrden,
+          x_extra3: facturaOrden,
+          x_ref_payco: ref,
+          x_extra1: String(d.x_extra1 || (orden && orden.uid) || ''),
+          x_extra2: String(d.x_extra2 || (orden && orden.planId) || ''),
+          x_cod_response: estado === 'PAGADO' ? '1' : codigoApi || '3',
+          x_transaction_id: (det && det.transaccionId) || '',
+          x_amount: (det && det.monto) || '',
+          x_currency_code: (det && det.moneda) || '',
+          x_franchise: (det && det.franquicia) || '',
+          x_customer_email: (det && det.email) || '',
+        },
+        cfg,
+        'respuesta'
+      );
+      if (activo) {
+        estado = 'PAGADO';
+      } else if (estado !== 'PAGADO' && codigoApi === '1') {
+        // ePayco dice APROBADA pero no pudimos aplicarla: se avisa para soporte.
+        console.warn(
+          `[EPAYCO] ref=${ref} está aprobada pero no pude activarla ` +
+            `(factura=${facturaOrden || 'sin factura'}). ` +
+            `Revisá /epayco/reparar?factura=${facturaOrden}`
+        );
+        const od = await db.collection('epayco_ordenes').doc(facturaOrden).get();
+        if (od.exists && od.data().activado === true) estado = 'PAGADO';
+      }
+    }
+
+    const estadoNorm = /rechaz|fallid|declinad|cancel|revers/i.test(estado)
+      ? 'RECHAZADO'
+      : estado;
     if (estadoNorm === 'PAGADO') return res.redirect('starkgo://pago/exitoso');
     if (estadoNorm === 'RECHAZADO') return res.redirect('starkgo://pago/fallido');
     return res.redirect('starkgo://pago/pendiente');
@@ -1991,14 +2703,57 @@ app.post('/epayco/confirmacion', async (req, res) => {
     const d = { ...(req.body || {}), ...(req.query || {}) };
     const cfg = await refrescarConfigEpayco();
     const codigo = String(d.x_cod_response || '').trim();
+    const ref = String(d.x_ref_payco || d.ref_payco || '').trim();
     const firmaOk = epaycoFirmaOk(cfg, d);
     console.log(
-      `[EPAYCO] Confirmación factura=${d.x_id_invoice || ''} cod=${codigo || '(falta)'} ` +
-        `firma=${firmaOk ? 'OK' : 'NO COINCIDE'} ref=${d.x_ref_payco || ''}`
+      `[EPAYCO] Confirmación factura=${d.x_id_invoice || d.x_extra3 || ''} ` +
+        `cod=${codigo || '(falta)'} firma=${firmaOk ? 'OK' : 'NO COINCIDE'} ref=${ref || ''}`
     );
     if (!firmaOk && cfg.firmaObligatoria) {
-      console.warn('[EPAYCO] Confirmación descartada: firma inválida (firmaObligatoria=true)');
-      return res.status(401).send('firma inválida');
+      // ⚠️ ANTES se descartaba con 401 SIN consultar la API: si las llaves del
+      // VPS no eran las de la cuenta que cobró (o ePayco rota `p_key`), TODOS
+      // los cobros reales se perdían y la membresía nunca se activaba.
+      // Ahora, si la notificación dice APROBADA, se contrasta con la API (que
+      // sólo responde con nuestras llaves privadas): si ePayco confirma el
+      // cobro, se activa igual. Si no se puede verificar, se mantiene el 401.
+      if (!epaycoAprobada(codigo)) {
+        console.warn('[EPAYCO] Confirmación descartada: firma inválida (firmaObligatoria=true)');
+        return res.status(401).send('firma inválida');
+      }
+      console.warn(
+        '[EPAYCO] ⚠️ Firma inválida pero el cobro dice APROBADO: verifico con la ' +
+          'API antes de descartarlo (revisá que las llaves del VPS sean las de la MISMA cuenta de ePayco).'
+      );
+    }
+
+    // 🔒 ESTE ENDPOINT NO PIDE SESIÓN: cualquiera puede hacerle un POST con
+    //    `x_cod_response=1&x_id_invoice=SG-…` y regalarse una membresía. Antes
+    //    se activaba igual (la firma sólo bloqueaba si `firmaObligatoria=true`,
+    //    que por defecto es false). Ahora, si la notificación dice APROBADA, se
+    //    exige UNA de estas dos pruebas:
+    //      a) la firma MD5 (sólo la puede calcular quien tenga `p_key`), o
+    //      b) que la API de ePayco confirme que ese `ref_payco` está aprobado.
+    if (epaycoAprobada(codigo)) {
+      let apiOk = false;
+      if (!firmaOk && ref) {
+        try {
+          const det = await epaycoConsultarEstado(ref);
+          apiOk = !!(det && det.ok);
+          console.log(
+            `[EPAYCO] Verificación con la API de ${ref}: ` +
+              `${apiOk ? 'APROBADA' : 'NO aprobada, o la API no contestó'}`
+          );
+        } catch (e) {
+          console.warn(`[EPAYCO] No pude verificar ${ref} con la API:`, e.message);
+        }
+      }
+      if (!firmaOk && !apiOk) {
+        console.warn(
+          '[EPAYCO] ⛔ Confirmación de cobro RECHAZADA: sin firma válida y sin ' +
+            'confirmación de la API (posible POST falsificado o llaves de otra cuenta).'
+        );
+        return res.status(401).send('cobro no verificado');
+      }
     }
     const activado = await epaycoActivarTransaccion(d, cfg, 'confirmacion');
     // ePayco sólo espera un 200 para dar por recibida la notificación.
@@ -2123,6 +2878,117 @@ app.get('/epayco/diag', async (req, res) => {
     // (4) ¿Qué flujo de checkout espera ePayco para nuestra cuenta?
     const esV2 = await epaycoEsV2(cfg);
 
+    // (5) AVISOS: las configuraciones que dejan los cobros "en el aire"
+    //     (el cliente paga / intenta pagar y la membresía nunca se activa).
+    const avisos = [];
+    const publicKeyArchivo = String(EPAYCO_PUBLIC_KEY || '').trim();
+    const pKeyArchivo = String(EPAYCO_P_KEY || '').trim();
+    // Las llaves de PRUEBA que trae `credenciales.local.json` (cuenta sandbox
+    // de ePayco). Si son las que están en uso, el checkout abre perfecto pero
+    // ePayco NO cobra en producción.
+    const LLAVES_DE_PRUEBA = {
+      publicKey: 'e1c82497f0130487a0781d7f749414cb',
+      custIdCliente: '1593290',
+    };
+    const esLlaveDePruebas =
+      !!cfg.publicKey &&
+      (cfg.publicKey === LLAVES_DE_PRUEBA.publicKey ||
+        (!!publicKeyArchivo && cfg.publicKey === publicKeyArchivo));
+
+    if (cfg.modo === 'live' && esLlaveDePruebas) {
+      avisos.push(
+        '🚨 modo=live con LLAVES DE PRUEBA: el cliente ve el checkout, ePayco ' +
+          'rechaza el cobro y NUNCA vuelve a /epayco/respuesta ni manda ' +
+          '/epayco/confirmacion → la orden queda CREADA para siempre. ' +
+          'Pegá las llaves de PRODUCCIÓN en Firestore config_pagos/epayco ' +
+          '(publicKey, privateKey, custIdCliente, pKey) y volvé a correr este diag.'
+      );
+    }
+    if (cfg.modo !== 'live' && cfg.produccion === true) {
+      avisos.push(
+        'El botón de ePayco está VISIBLE (produccion=true) pero modo=' +
+          cfg.modo +
+          ': los cobros son SIMULADOS (no entra dinero). Poné modo=live cuando ' +
+          'tengas las llaves de producción.'
+      );
+    }
+    if (esLlaveDePruebas && String(cfg.custIdCliente || '') !== LLAVES_DE_PRUEBA.custIdCliente) {
+      avisos.push(
+        'La publicKey es la de pruebas pero el custIdCliente no: las llaves son ' +
+          'de cuentas distintas → la firma del webhook nunca va a coincidir.'
+      );
+    }
+    if (cfg.firmaObligatoria && pKeyArchivo && cfg.pKey === pKeyArchivo && esLlaveDePruebas === false) {
+      avisos.push(
+        'firmaObligatoria=true y `pKey` es la de pruebas de credenciales.local.json: ' +
+          'si la cuenta que cobra es otra, ePayco rechaza la firma.'
+      );
+    }
+    if (String(cfg.moneda || '').toUpperCase() !== 'COP' && String(cfg.pais || '').toUpperCase() === 'CO') {
+      avisos.push(
+        'moneda=' +
+          cfg.moneda +
+          ' con pais=CO: confirmá en el panel de ePayco que la cuenta tenga ' +
+          'habilitado el cobro en ' +
+          cfg.moneda +
+          ' (si no, el checkout rechaza el pago sin avisar a la app).'
+      );
+    }
+    if (!cfg.pKey || !cfg.custIdCliente) {
+      avisos.push(
+        'Falta pKey y/o custIdCliente: la firma del webhook NO se puede validar ' +
+          '(se depende sólo de la API para acreditar cobros).'
+      );
+    }
+
+    // (6) RESUMEN de las últimas órdenes: ¿los clientes llegan a abrir el
+    //     checkout y no vuelven? Es el dato que delata el problema.
+    //     · checkoutAbierto pero sin refPayco → llegó a ePayco y el pago no volvió.
+    //     · ni siquiera checkoutAbierto      → el WebView no cargó la página.
+    let resumenOrdenes = null;
+    try {
+      const snapO = await db.collection('epayco_ordenes').limit(60).get();
+      let abiertos = 0;
+      let creadas = 0;
+      let pagadas = 0;
+      let conRefPayco = 0;
+      let volvieronPorNavegador = 0;
+      let sinAbrir = 0;
+      snapO.forEach((doc) => {
+        const o = doc.data() || {};
+        const est = String(o.estado || '').toUpperCase();
+        if (o.checkoutAbiertoEn) abiertos++;
+        if (est === 'PAGADO') pagadas++;
+        if (o.refPayco) conRefPayco++;
+        if (String(o.origen || '') === 'respuesta') volvieronPorNavegador++;
+        if (est === 'CREADA' || est === 'PRUEBA') {
+          creadas++;
+          if (!o.checkoutAbiertoEn) sinAbrir++;
+        }
+      });
+      resumenOrdenes = {
+        muestra: snapO.size,
+        checkoutAbierto: abiertos,
+        nuncaAbrieronCheckout: sinAbrir,
+        sinConfirmar: creadas,
+        pagadas,
+        conRefPayco,
+        volvieronPorNavegador,
+      };
+      if (abiertos > 0 && conRefPayco === 0) {
+        avisos.push(
+          'Diagnóstico: ' +
+            abiertos +
+            ' órdenes abrieron el checkout de ePayco y NINGUNA tiene `refPayco` → ' +
+            'los cobros no se están completando del lado de ePayco (llaves/modo/moneda). ' +
+            'Revisá el panel de ePayco → Transacciones: si ahí tampoco aparecen, ' +
+            'ePayco ni siquiera intentó el cobro (cuenta/llaves).'
+        );
+      }
+    } catch (e) {
+      resumenOrdenes = { error: e.message };
+    }
+
     res.json({
       ok: apiOk && !!ordenTest,
       produccion: cfg.produccion,
@@ -2160,6 +3026,13 @@ app.get('/epayco/diag', async (req, res) => {
       montoMaxAppCop: await epaycoMontoMaxCop(cfg, tasa.valor),
       firmaObligatoria: cfg.firmaObligatoria,
       tasaUsdCop: tasa.valor,
+      // ¿Sospechas de un cobro que no se activó? Empezá por acá:
+      //   avisos        → configuración que rompe el cobro (vacío = todo bien)
+      //   resumenOrdenes→ cuántos clientes abrieron el checkout y cuántos pagos
+      //                   volvieron (checkoutAbierto > 0 y conRefPayco = 0 →
+      //                   ePayco no está completando los cobros)
+      avisos,
+      resumenOrdenes,
       // Pegá esto en el navegador del celular para ver el checkout de ePayco:
       urlCheckoutPrueba: ordenTest ? `${EPAYCO_VPS}/epayco/checkout?factura=${ordenTest}` : null,
     });
@@ -2281,13 +3154,17 @@ app.post('/epayco/verificar', verificarTokenUsuario, async (req, res) => {
     const pagado = planes.length > 0;
     console.log(
       `[EPAYCO] Verificar uid=${uid} plan=${planId || 'cualquiera'} → ` +
-        `activados=${r.activados.length} yaActivos=${r.yaActivos.length} pagado=${pagado}`
+        `activados=${r.activados.length} yaActivos=${r.yaActivos.length} ` +
+        `reversados=${(r.reversados || []).length} pagado=${pagado}`
     );
     res.json({
       ok: true,
       pagado,
       activados: r.activados.length,
       yaActivos: r.yaActivos.length,
+      // Cobros que figuraban PAGADOS y ePayco ya reporta reversados/anulados.
+      // NO se cuentan como pagados (ver `epaycoRevisarVigencia`).
+      reversados: r.reversados || [],
       planes,
       ordenes: [...r.activados, ...r.yaActivos],
     });
@@ -2297,80 +3174,559 @@ app.post('/epayco/verificar', verificarTokenUsuario, async (req, res) => {
   }
 });
 
+// ── GET /epayco/reconciliar — soporte: conciliar TODO contra ePayco ──
+// (sólo con la apikey admin)
+//   /epayco/reconciliar?apikey=…                  → últimas 40 órdenes
+//   /epayco/reconciliar?apikey=…&uid=UID          → las de ese cliente
+//   /epayco/reconciliar?apikey=…&dias=90          → ventana de tiempo
+//
+// Qué hace con CADA orden que tenga `refPayco` guardado:
+//   · PENDIENTE / CREADA / RECHAZADA → si ePayco ya la acredita, ACTIVA.
+//   · PAGADO                         → si ePayco la reversó/anuló, marca
+//                                      REVERSADO (y con `revertirAuto` corta la
+//                                      membresía).
+// Es la herramienta para "actualicé/removí un pago en el panel de ePayco y la
+// app no cambió de estado".
+app.get('/epayco/reconciliar', async (req, res) => {
+  if (req.query.apikey !== 'starkgo_admin_2025') {
+    return res.status(401).json({ error: 'No autorizado' });
+  }
+  const uidFiltro = String(req.query.uid || '').trim();
+  const dias = Math.max(1, Math.min(365, Number(req.query.dias) || 60));
+  const limite = Math.max(1, Math.min(100, Number(req.query.limite) || 40));
+  try {
+    const cfg = await refrescarConfigEpayco();
+    let q = db.collection('epayco_ordenes');
+    if (uidFiltro) q = q.where('uid', '==', uidFiltro);
+    const snap = await q.limit(limite).get();
+
+    const desdeMs = Date.now() - dias * 24 * 3600 * 1000;
+    const resultado = [];
+    for (const d of snap.docs) {
+      const o = d.data() || {};
+      const factura = d.id;
+      if (factura.startsWith('pago_')) continue; // espejo de idempotencia
+      const refPayco = String(o.refPayco || '').trim();
+      if (!refPayco) {
+        resultado.push({ factura, uid: o.uid || null, accion: 'sin-refpayco' });
+        continue;
+      }
+      const creadoMs = fechaAMs(o.creadoEn) || fechaAMs(o.actualizadoEn);
+      if (creadoMs > 0 && creadoMs < desdeMs) continue;
+
+      const estadoAntes = String(o.estado || '').toUpperCase();
+      const det = await epaycoConsultarEstado(refPayco);
+      if (!det) {
+        resultado.push({ factura, uid: o.uid || null, antes: estadoAntes, accion: 'api-sin-respuesta' });
+        continue;
+      }
+
+      if (det.ok && estadoAntes !== 'PAGADO') {
+        const fecha = await epaycoActivarTransaccion(
+          {
+            x_id_invoice: factura,
+            x_extra3: factura,
+            x_ref_payco: refPayco,
+            x_cod_response: det.codigo || '1',
+            x_transaction_id: det.transaccionId || '',
+            x_amount: det.monto || '',
+            x_currency_code: det.moneda || '',
+          },
+          cfg,
+          'reconciliar'
+        );
+        if (fecha) {
+          await db
+            .collection('epayco_ordenes')
+            .doc(factura)
+            .set(
+              {
+                activado: true,
+                activadoEn: admin.firestore.Timestamp.now(),
+                activadoPor: 'reconciliar',
+              },
+              { merge: true }
+            );
+        }
+        resultado.push({ factura, uid: o.uid || null, antes: estadoAntes, accion: 'activado' });
+        continue;
+      }
+
+      if (!det.ok && estadoAntes === 'PAGADO') {
+        const vig = await epaycoRevisarVigencia(factura, o, cfg, 0);
+        resultado.push({
+          factura,
+          uid: o.uid || null,
+          antes: estadoAntes,
+          despues: vig === 'reversado' ? 'REVERSADO' : estadoAntes,
+          accion: vig === 'reversado' ? 'reversado' : 'revisar-manual',
+          estadoEpayco: det.estado || det.codigo || null,
+        });
+        continue;
+      }
+
+      resultado.push({
+        factura,
+        uid: o.uid || null,
+        antes: estadoAntes,
+        accion: 'sin-cambios',
+        estadoEpayco: det.estado || det.codigo || null,
+      });
+    }
+
+    const cuenta = (accion) => resultado.filter((r) => r.accion === accion).length;
+    console.log(
+      `[EPAYCO] Reconciliar uid=${uidFiltro || '*'} dias=${dias} → ` +
+        `activados=${cuenta('activado')} reversados=${cuenta('reversado')} ` +
+        `sinRespuesta=${cuenta('api-sin-respuesta')}`
+    );
+    res.json({
+      ok: true,
+      uid: uidFiltro || null,
+      dias,
+      ordenes: resultado.length,
+      activados: cuenta('activado'),
+      reversados: cuenta('reversado'),
+      sinRespuesta: cuenta('api-sin-respuesta'),
+      detalle: resultado,
+    });
+  } catch (e) {
+    console.error('[EPAYCO] reconciliar:', e.message);
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// ── /epayco/config — soporte: VER y CAMBIAR la config sin abrir Firestore ──
+// (sólo con la apikey admin, igual que /epayco/reparar)
+//   GET  /epayco/config?apikey=…                 → config efectiva (llaves enmascaradas)
+//   POST /epayco/config?apikey=…&modo=test&moneda=COP&produccion=true
+//        (los campos también se aceptan por body JSON o form-urlencoded)
+//
+// Para qué sirve: `modo` decide si ePayco cobra de verdad (`live`) o simula
+// (`test`), y `produccion` si el botón se VE en la app. En la consola de
+// Firebase es fácil dejar `produccion` como texto ("true") o cambiar la
+// `moneda` sin querer; acá se valida, se escribe y se responde la config que
+// quedó + los avisos de configuraciones que dejan cobros "en el aire".
+// El VPS re-lee `config_pagos/epayco` cada 15 s → NO hay que reiniciar nada.
+const CAMPOS_CONFIG_EPAYCO = [
+  'modo',
+  'moneda',
+  'pais',
+  'produccion',
+  'custIdCliente',
+  'publicKey',
+  'privateKey',
+  'pKey',
+  'firmaObligatoria',
+  'revertirAuto',
+  'conciliarAuto',
+];
+
+// Las llaves de PRUEBA que trae `credenciales.local.json` (cuenta sandbox).
+const EPAYCO_LLAVE_PUBLICA_DE_PRUEBA = 'e1c82497f0130487a0781d7f749414cb';
+
+function resumenConfigEpayco(cfg) {
+  return {
+    doc: 'config_pagos/epayco',
+    modo: cfg.modo,
+    produccion: cfg.produccion,
+    moneda: cfg.moneda,
+    pais: cfg.pais,
+    custIdCliente: cfg.custIdCliente,
+    publicKey: maskClave(cfg.publicKey),
+    privateKey: maskClave(cfg.privateKey),
+    pKey: maskClave(cfg.pKey),
+    firmaObligatoria: cfg.firmaObligatoria,
+    revertirAuto: cfg.revertirAuto,
+    conciliarAuto: cfg.conciliarAuto,
+    // Es lo que termina en `TEST` dentro de /epayco/checkout.
+    checkoutUsaTest: cfg.modo !== 'live',
+    llavesDePrueba: String(cfg.publicKey || '') === EPAYCO_LLAVE_PUBLICA_DE_PRUEBA,
+  };
+}
+
+// Avisos de configuraciones que hacen que el cliente "pague" y la membresía
+// nunca se active (mismo criterio que /epayco/diag).
+function avisosConfigEpayco(cfg) {
+  const avisos = [];
+  const esPrueba = String(cfg.publicKey || '') === EPAYCO_LLAVE_PUBLICA_DE_PRUEBA;
+  if (cfg.modo === 'live' && esPrueba) {
+    avisos.push(
+      'modo=live con LLAVES DE PRUEBA: ePayco rechaza el cobro y no manda ' +
+        '/epayco/confirmacion → las órdenes quedan CREADA para siempre. ' +
+        'O poné modo=test, o cargá las llaves de PRODUCCIÓN (publicKey, privateKey, ' +
+        'custIdCliente, pKey).'
+    );
+  }
+  if (cfg.modo !== 'live' && cfg.produccion === true) {
+    avisos.push(
+      `El botón está VISIBLE (produccion=true) pero modo=${cfg.modo}: los cobros son ` +
+        'SIMULADOS (no entra dinero).'
+    );
+  }
+  if (String(cfg.moneda || '').toUpperCase() !== 'COP' && String(cfg.pais || '').toUpperCase() === 'CO') {
+    avisos.push(
+      `moneda=${cfg.moneda} con pais=CO: confirmá que la cuenta tenga habilitado el ` +
+        `cobro en ${cfg.moneda} (si no, ePayco rechaza sin avisar a la app).`
+    );
+  }
+  if (!cfg.pKey || !cfg.custIdCliente) {
+    avisos.push('Falta pKey y/o custIdCliente: la firma del webhook no se puede validar.');
+  }
+  return avisos;
+}
+
+app.get('/epayco/config', async (req, res) => {
+  if (req.query.apikey !== 'starkgo_admin_2025') {
+    return res.status(401).json({ error: 'No autorizado' });
+  }
+  try {
+    const cfg = await refrescarConfigEpayco({ forzar: true });
+    res.json({ ok: true, ...resumenConfigEpayco(cfg), avisos: avisosConfigEpayco(cfg) });
+  } catch (e) {
+    console.error('[EPAYCO] config GET:', e.message);
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/epayco/config', async (req, res) => {
+  if (req.query.apikey !== 'starkgo_admin_2025') {
+    return res.status(401).json({ error: 'No autorizado' });
+  }
+  // Los campos se pueden mandar por query (?modo=test) o por body (JSON/form).
+  const fuente = { ...(req.query || {}), ...(req.body || {}) };
+  const trae = (k) => fuente[k] !== undefined && fuente[k] !== null && String(fuente[k]).trim() !== '';
+  const aBooleano = (v) => {
+    const s = String(v).trim().toLowerCase();
+    if (['true', '1', 'si', 'sí', 'yes', 'on', 'activo'].includes(s)) return true;
+    if (['false', '0', 'no', 'off', 'inactivo'].includes(s)) return false;
+    return null; // valor no reconocido
+  };
+  const cambios = {};
+  const errores = [];
+  try {
+    // `modo`: test = sandbox (no entra dinero) · live = cobra de verdad.
+    if (trae('modo')) {
+      const m = String(fuente.modo).trim().toLowerCase();
+      if (['test', 'sandbox', 'pruebas', 'prueba'].includes(m)) cambios.modo = 'test';
+      else if (m === 'live') cambios.modo = 'live';
+      else errores.push(`modo="${fuente.modo}" no es válido (usá test o live)`);
+    }
+    // `moneda` / `pais`: ePayco trabaja con ISO-4217 / ISO-3166 de 3 y 2 letras.
+    if (trae('moneda')) {
+      const mon = String(fuente.moneda).trim().toUpperCase();
+      if (/^[A-Z]{3}$/.test(mon)) cambios.moneda = mon;
+      else errores.push(`moneda="${fuente.moneda}" no es válida (3 letras: COP, USD…)`);
+    }
+    if (trae('pais')) {
+      const p = String(fuente.pais).trim().toUpperCase();
+      if (/^[A-Z]{2}$/.test(p)) cambios.pais = p;
+      else errores.push(`pais="${fuente.pais}" no es válido (2 letras: CO, US…)`);
+    }
+    // Interruptores booleanos.
+    for (const k of ['produccion', 'firmaObligatoria', 'revertirAuto', 'conciliarAuto']) {
+      if (!trae(k)) continue;
+      const b = aBooleano(fuente[k]);
+      if (b === null) errores.push(`${k}="${fuente[k]}" no es un booleano (true|false)`);
+      else cambios[k] = b;
+    }
+    // Llaves. Se validan sólo si las mandan (no se tocan las que ya están).
+    if (trae('custIdCliente')) {
+      const c = String(fuente.custIdCliente).trim();
+      if (c.length >= 3) cambios.custIdCliente = c;
+      else errores.push(`custIdCliente="${c}" parece incompleto`);
+    }
+    for (const k of ['publicKey', 'privateKey', 'pKey']) {
+      if (!trae(k)) continue;
+      const v = String(fuente[k]).trim();
+      if (v.length >= 8) cambios[k] = v;
+      else errores.push(`${k} parece incompleta (${v.length} caracteres)`);
+    }
+
+    const campos = Object.keys(cambios);
+    if (!campos.length && !errores.length) {
+      return res.status(400).json({
+        ok: false,
+        error: 'No mandaste ningún campo para cambiar.',
+        camposAceptados: CAMPOS_CONFIG_EPAYCO,
+        ejemplo: '/epayco/config?apikey=…&modo=test&moneda=COP&produccion=true',
+      });
+    }
+    if (errores.length) {
+      return res.status(400).json({ ok: false, error: 'Revisá los valores', errores });
+    }
+
+    cambios.actualizado = admin.firestore.Timestamp.now();
+    await db.collection('config_pagos').doc('epayco').set(cambios, { merge: true });
+    // Releer YA (sin esperar los 15 s) para devolver la config que quedó activa.
+    const cfg = await refrescarConfigEpayco({ forzar: true });
+    console.log(
+      `[EPAYCO] Config actualizada por soporte: ${campos.join(', ')} ` +
+        `→ modo=${cfg.modo} moneda=${cfg.moneda} produccion=${cfg.produccion}`
+    );
+    res.json({
+      ok: true,
+      cambios: campos,
+      ...resumenConfigEpayco(cfg),
+      avisos: avisosConfigEpayco(cfg),
+    });
+  } catch (e) {
+    console.error('[EPAYCO] config POST:', e.message);
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// ════════════════════════════════════════════════════════════════════
+//  REPARAR UN COBRO DE ePAYCO (soporte) — núcleo compartido
+//
+//  Lo usan dos endpoints:
+//    · GET  /epayco/reparar?factura=…[&ref=…]   → UNA factura (o `?uid=`)
+//    · POST /epayco/reparar                     → LOTE (pegar muchas juntas)
+//
+//  Devuelve SIEMPRE un objeto `{ http, … }` en vez de lanzar: así un lote de
+//  70 facturas no se corta porque una de ellas no exista.
+//
+//  ⚠️ Caso real (09/11/2026): 69 órdenes (13/10 → 09/11) quedaron en CREADA
+//  con `refPayco: null`. Como "Verificar estado", /epayco/reconciliar y el
+//  cron sólo le consultan la API a una orden CON `refPayco`, esas compras no
+//  se podían acreditar NI a mano: el operador veía el cobro aprobado en el
+//  panel de ePayco y no había forma de pasarlo a la app. Ahora `&ref=` lo
+//  completa (verificado contra la API) y el POST lo hace en lote.
+// ════════════════════════════════════════════════════════════════════
+async function repararFacturaEpayco(
+  facturaPedida,
+  { refManual = '', pisarRef = false, dry = false } = {}
+) {
+  const factura = String(facturaPedida || '').trim();
+  if (!factura) return { http: 400, ok: false, error: 'Falta la factura' };
+  const doc = await db.collection('epayco_ordenes').doc(factura).get();
+  if (!doc.exists) {
+    return { http: 404, ok: false, factura, error: 'No existe esa factura' };
+  }
+  const o = doc.data() || {};
+  let estado = String(o.estado || '').toUpperCase();
+  const refGuardada = String(o.refPayco || '').trim();
+
+  // ── (1) `&ref=` : completar la referencia que nunca se guardó ──
+  // Sólo dígitos (el `ref_payco` de ePayco es un entero). Se escribe en
+  // `o.refPayco` para que TODO lo de abajo (consulta a la API, firma,
+  // idempotencia `pago_<ref>`) funcione igual que en un cobro normal.
+  if (refManual) {
+    if (!/^\d{3,}$/.test(refManual)) {
+      return {
+        http: 400,
+        ok: false,
+        factura,
+        error: `ref inválida: "${refManual}" (el ref_payco de ePayco son sólo números)`,
+      };
+    }
+    if (refGuardada && refGuardada !== refManual && !pisarRef) {
+      return {
+        http: 409,
+        ok: false,
+        factura,
+        refPayco: refGuardada,
+        error:
+          `La orden ya tiene refPayco=${refGuardada} y no coincide con ${refManual}. ` +
+          'No se pisa sola para no activar dos veces la misma compra; si estás ' +
+          'SEGURO de que la guardada está mal, agregá &pisarRef=1.',
+      };
+    }
+    if (refGuardada && refGuardada !== refManual) {
+      console.warn(
+        `[EPAYCO] Reparar: se PISA la ref de ${factura} ` +
+          `(${refGuardada} → ${refManual}) por pedido explícito (pisarRef=1)`
+      );
+    }
+    o.refPayco = refManual;
+  }
+
+  // ── (2) El árbitro es ePayco, no el estado local ──
+  // El estado local puede estar VIEJO (webhook perdido) o marcado REVERSADO
+  // por error. Se consulta la API y, si ePayco lo da por aprobado, se sigue.
+  // En modo `dry` se consulta igual: la idea es veredicto + no escribir nada.
+  const refLocal = String(o.refPayco || '').trim();
+  let det = null;
+  if (refLocal && (estado !== 'PAGADO' || dry)) {
+    try {
+      det = await epaycoConsultarEstado(refLocal);
+    } catch (e) {
+      console.warn(`[EPAYCO] Reparar: no pude consultar ${refLocal}:`, e.message);
+    }
+  }
+
+  // La API devuelve también la factura que ePayco tiene guardada: si no es la
+  // misma, esa ref es de OTRA compra (error típico al copiar del panel) y
+  // activarla sería acreditar un pago que no es de esta orden.
+  const facturaEpayco = det && det.idInvoice ? String(det.idInvoice).trim() : '';
+  if (facturaEpayco && facturaEpayco.toUpperCase() !== factura.toUpperCase() && !pisarRef) {
+    return {
+      http: 409,
+      ok: false,
+      factura,
+      refPayco: refLocal,
+      facturaEpayco,
+      error:
+        `La ref ${refLocal} es de la factura ${facturaEpayco}, no de ${factura}. ` +
+        'No se activa (sería acreditar la compra de otro); si estás SEGURO, agregá &pisarRef=1.',
+    };
+  }
+
+  if (estado !== 'PAGADO' && !(det && det.ok)) {
+    return {
+      http: 200,
+      ok: true,
+      activado: false,
+      factura,
+      estado: estado || '(todavía sin estado)',
+      refPayco: refLocal || null,
+      estadoEpayco: det ? det.estado || det.codigo || null : null,
+      errorEpayco: det ? det.errorApi || null : null,
+      prueba: det && det.testRequest ? det.testRequest : null,
+      pista:
+        'ePayco no confirmó este cobro como PAGADO. Mirá el pago en el panel ' +
+        'de ePayco y, si está aprobado, revisá que la URL de confirmación ' +
+        'apunte a /epayco/confirmacion. Si la orden no tiene refPayco, pasá la ' +
+        'referencia del panel con &ref=REF_PAYCO (se verifica contra la API).',
+    };
+  }
+
+  // (3) Si lo aprobó la API (no estaba PAGADO), la orden queda en PAGADO.
+  if (estado !== 'PAGADO' && !dry) {
+    console.log(
+      `[EPAYCO] Reparar: ${factura} figuraba ${estado || '(sin estado)'} pero ` +
+        'ePayco lo da por APROBADO → se activa'
+    );
+    await db
+      .collection('epayco_ordenes')
+      .doc(factura)
+      .set(
+        {
+          estado: 'PAGADO',
+          codResponse: (det && det.codigo) || null,
+          // Si la ref la trajo el operador (`&ref=`), queda guardada: a
+          // partir de acá "Verificar estado" y la conciliación ya pueden
+          // consultarle el estado a ePayco por su cuenta.
+          ...(refLocal ? { refPayco: refLocal } : {}),
+          actualizadoEn: admin.firestore.Timestamp.now(),
+        },
+        { merge: true }
+      );
+    estado = 'PAGADO';
+  }
+
+  const planId = String(o.planId || '');
+  const uidOrden = String(o.uid || '');
+  const refPayco = String(o.refPayco || '');
+  if (!PLANES_MP[planId] || !uidOrden) {
+    return {
+      http: 400,
+      ok: false,
+      factura,
+      error: `La orden no tiene datos usables (planId=${planId || '-'}, uid=${uidOrden || '-'})`,
+    };
+  }
+  // La clave de idempotencia (`pago_<ref>`) es lo que impide que la MISMA
+  // compra sume dos veces los meses, aunque se repare varias veces.
+  const claveIdempotencia = refPayco ? `pago_${refPayco}` : `epayco_${factura}`;
+
+  // (4) SIMULACIÓN: se verificó contra ePayco pero NO se escribe nada. Sirve
+  // para pegar 70 facturas y ver primero cuáles se van a activar.
+  if (dry) {
+    return {
+      http: 200,
+      ok: true,
+      dry: true,
+      activado: false,
+      // Si la orden ya estaba PAGADO y con `activado: true`, la clave
+      // `pago_<ref>` ya existe: repararla no sumaría meses (sería "ya estaba").
+      activaria: !(estado === 'PAGADO' && o.activado === true),
+      yaEstaba: estado === 'PAGADO' && o.activado === true,
+      quedariaEn: 'PAGADO',
+      factura,
+      uid: uidOrden,
+      planId,
+      refPayco: refPayco || null,
+      estado,
+      estadoEpayco: det ? det.estado || det.codigo || null : null,
+      montoEpayco: det && det.monto ? `${det.monto} ${det.moneda || ''}`.trim() : null,
+      prueba: det && det.testRequest ? det.testRequest : null,
+      claveIdempotencia,
+    };
+  }
+
+  // Esta es una reparación MANUAL de soporte (va con la apikey admin), así
+  // que se pasa `forzar`: si el cobro ya figura aplicado pero el cliente
+  // reclama que no tiene acceso, se vuelve a activar a propósito.
+  const fecha = await activarMembresia(
+    uidOrden,
+    planId,
+    'ePayco',
+    claveIdempotencia,
+    'epayco_ordenes',
+    { forzar: true }
+  );
+  await db
+    .collection('epayco_ordenes')
+    .doc(factura)
+    .set(
+      {
+        activado: true,
+        activadoEn: admin.firestore.Timestamp.now(),
+        activadoPor: 'reparar',
+        ...(refPayco ? { refPayco } : {}),
+      },
+      { merge: true }
+    );
+  console.log(
+    `[EPAYCO] Reparar factura=${factura} uid=${uidOrden} plan=${planId} → ${
+      fecha ? 'ACTIVADO' : 'ya estaba'
+    }`
+  );
+  return {
+    http: 200,
+    ok: true,
+    activado: !!fecha,
+    yaEstaba: !fecha,
+    factura,
+    uid: uidOrden,
+    planId,
+    refPayco: refPayco || null,
+    vence: fecha ? fecha.toISOString() : null,
+  };
+}
+
 // ── GET /epayco/reparar — soporte: activar un pago que quedó pendiente ──
 // (sólo con la apikey admin, igual que /consumo/manual)
 //   /epayco/reparar?apikey=…&factura=SG-XXXXXX-YYYY   → activa ESA factura
 //   /epayco/reparar?apikey=…&uid=UID_DEL_CLIENTE      → activa todas sus
 //                                                        órdenes PAGADAS
+//   /epayco/reparar?apikey=…&factura=…&ref=386621824  → la orden quedó SIN
+//        `refPayco` (el webhook nunca llegó): se pasa la referencia que
+//        muestra el panel de ePayco, se VERIFICA contra la API (esa es la
+//        prueba real del cobro) y se guarda en la orden.
+//   …&dry=1  → veredicto de ePayco SIN escribir nada (simulación).
 app.get('/epayco/reparar', async (req, res) => {
   if (req.query.apikey !== 'starkgo_admin_2025') {
     return res.status(401).json({ error: 'No autorizado' });
   }
   const factura = String(req.query.factura || '').trim();
   const uid = String(req.query.uid || '').trim();
+  const refManual = String(req.query.ref || req.query.refPayco || '').trim();
+  // `&pisarRef=1` = el operador confirma que la ref guardada está mal y que
+  // hay que reemplazarla. Sin esto, una ref distinta se rechaza (409).
+  const pisarRef = aBool(req.query.pisarRef);
+  // `&dry=1` (o `&simular=1`) = consultar a ePayco y NO escribir nada.
+  const dry = aBool(req.query.dry) || aBool(req.query.simular);
   try {
     // (a) Una factura concreta.
     if (factura) {
-      const doc = await db.collection('epayco_ordenes').doc(factura).get();
-      if (!doc.exists) {
-        return res.status(404).json({ ok: false, error: 'No existe esa factura' });
-      }
-      const o = doc.data() || {};
-      const estado = String(o.estado || '').toUpperCase();
-      if (estado !== 'PAGADO') {
-        return res.json({
-          ok: true,
-          activado: false,
-          factura,
-          estado: estado || '(todavía sin estado)',
-          pista:
-            'ePayco no confirmó este cobro como PAGADO. Mirá el pago en el panel ' +
-            'de ePayco y, si está aprobado, revisá que la URL de confirmación ' +
-            'apunte a /epayco/confirmacion.',
-        });
-      }
-      const planId = String(o.planId || '');
-      const uidOrden = String(o.uid || '');
-      const refPayco = String(o.refPayco || '');
-      if (!PLANES_MP[planId] || !uidOrden) {
-        return res.status(400).json({
-          ok: false,
-          error: `La orden no tiene datos usables (planId=${planId || '-'}, uid=${uidOrden || '-'})`,
-        });
-      }
-      // Esta es una reparación MANUAL de soporte (va con la apikey admin), así
-      // que se pasa `forzar`: si el cobro ya figura aplicado pero el cliente
-      // reclama que no tiene acceso, se vuelve a activar a propósito.
-      const fecha = await activarMembresia(
-        uidOrden,
-        planId,
-        'ePayco',
-        refPayco ? `pago_${refPayco}` : `epayco_${factura}`,
-        'epayco_ordenes',
-        { forzar: true }
-      );
-      await db
-        .collection('epayco_ordenes')
-        .doc(factura)
-        .set(
-          {
-            activado: true,
-            activadoEn: admin.firestore.Timestamp.now(),
-            activadoPor: 'reparar',
-          },
-          { merge: true }
-        );
-      console.log(`[EPAYCO] Reparar factura=${factura} uid=${uidOrden} plan=${planId} → ${fecha ? 'ACTIVADO' : 'ya estaba'}`);
-      return res.json({
-        ok: true,
-        activado: !!fecha,
-        yaEstaba: !fecha,
-        factura,
-        uid: uidOrden,
-        planId,
-        refPayco: refPayco || null,
-        vence: fecha ? fecha.toISOString() : null,
+      const { http, ...cuerpo } = await repararFacturaEpayco(factura, {
+        refManual,
+        pisarRef,
+        dry,
       });
+      return res.status(http || 200).json(cuerpo);
     }
 
     // (b) Todas las órdenes PAGADAS de un usuario.
@@ -2387,6 +3743,119 @@ app.get('/epayco/reparar', async (req, res) => {
     });
   } catch (e) {
     console.error('[EPAYCO] reparar:', e.message);
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// Normaliza lo que llegue al POST /epayco/reparar a `[{ factura, ref }]`.
+// Acepta lo que sea más cómodo de pegar desde el panel de ePayco:
+//   · texto/CSV   → SG-o6yXXG-MUA8VJN2;386594168  (una línea por cobro)
+//   · {"refs":[{"factura":"SG-…","ref":"386…"}]}
+//   · {"facturas":{"SG-…":"386…"}}
+//   · {"factura":"SG-…","ref":"386…"}   (una sola)
+function paresDeLote(cuerpo) {
+  if (typeof cuerpo === 'string') return paresFacturaRef(cuerpo);
+  let crudos = [];
+  if (Array.isArray(cuerpo)) {
+    crudos = cuerpo;
+  } else if (cuerpo && typeof cuerpo === 'object') {
+    if (Array.isArray(cuerpo.refs)) {
+      crudos = cuerpo.refs;
+    } else if (cuerpo.facturas && typeof cuerpo.facturas === 'object') {
+      crudos = Object.keys(cuerpo.facturas).map((factura) => ({
+        factura,
+        ref: cuerpo.facturas[factura],
+      }));
+    } else if (cuerpo.factura) {
+      crudos = [cuerpo];
+    }
+  }
+  const salida = [];
+  for (const c of crudos) {
+    const factura = String((c && (c.factura || c.invoice || c.id)) || '').trim();
+    const ref = String((c && (c.ref || c.refPayco || c.ref_payco)) || '').trim();
+    if (factura && ref) salida.push({ factura, ref });
+  }
+  return salida;
+}
+
+// ── POST /epayco/reparar — soporte: reparar en LOTE ──
+// Con 69 compras trabadas, repararlas de a una no es viable (caso real del
+// 09/11/2026): se pega el texto del panel y se reparan todas juntas.
+//
+//   curl -X POST 'http://…/epayco/reparar?apikey=…&dry=1' \
+//        -H 'Content-Type: text/plain' --data-binary @cobros.csv
+//   curl -X POST 'http://…/epayco/reparar?apikey=…' \
+//        -H 'Content-Type: application/json' \
+//        -d '{"refs":[{"factura":"SG-…","ref":"386594168"}]}'
+//
+// ⚠️ Cada reparación se verifica contra la API de ePayco; si la ref no existe
+// o no está aprobada, esa factura simplemente no se activa (no rompe el lote).
+app.post('/epayco/reparar', async (req, res) => {
+  if (req.query.apikey !== 'starkgo_admin_2025') {
+    return res.status(401).json({ error: 'No autorizado' });
+  }
+  const pisarRef = aBool(req.query.pisarRef);
+  const dry = aBool(req.query.dry) || aBool(req.query.simular);
+  // Cada factura cuesta 1 consulta a la API: 200 es un techo sano.
+  const TOPE_LOTE = 200;
+  try {
+    const pares = paresDeLote(req.body);
+    if (!pares.length) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          'No encontré pares (factura, ref). Pegá el texto del panel de ePayco ' +
+          '(una línea por cobro, con la factura SG-… y el ref_payco) o mandá ' +
+          '{"refs":[{"factura":"SG-…","ref":"386594168"}]}.',
+        recibido: typeof req.body === 'string' ? req.body.slice(0, 400) : req.body || null,
+      });
+    }
+    const lote = pares.slice(0, TOPE_LOTE);
+    const resultados = [];
+    for (const p of lote) {
+      try {
+        const r = await repararFacturaEpayco(p.factura, {
+          refManual: p.ref,
+          pisarRef,
+          dry,
+        });
+        resultados.push(r || {});
+      } catch (e) {
+        resultados.push({
+          http: 500,
+          ok: false,
+          factura: p.factura,
+          refPayco: p.ref,
+          error: e.message,
+        });
+      }
+    }
+    const cuenta = (f) => resultados.filter(f).length;
+    const activadas = cuenta((r) => r.activado === true);
+    const activaria = cuenta((r) => r.activaria === true);
+    const yaEstaban = cuenta((r) => r.yaEstaba === true);
+    const errores = cuenta((r) => r.ok === false);
+    const resumen = {
+      ok: true,
+      dry,
+      total: resultados.length,
+      recortado: pares.length > lote.length ? pares.length - lote.length : 0,
+      activadas,
+      activaria,
+      yaEstaban,
+      sinConfirmar: resultados.length - activadas - activaria - yaEstaban - errores,
+      errores,
+      resultados,
+    };
+    console.log(
+      `[EPAYCO] Reparar LOTE: ${resumen.total} facturas · activadas=${activadas}` +
+        ` · simuladas=${activaria} · yaEstaban=${yaEstaban}` +
+        ` · errores=${errores}${dry ? ' (DRY: no se escribió nada)' : ''}`
+    );
+    res.json(resumen);
+  } catch (e) {
+    console.error('[EPAYCO] reparar lote:', e.message);
     res.status(500).json({ ok: false, error: e.message });
   }
 });
@@ -4428,6 +5897,99 @@ cron.schedule('*/30 * * * *', async () => {
   catch (e) { console.error('[CRON] Error en tracking consumo:', e.message); }
 });
 
+// ── Monitor MikroTik 24/7 (cada minuto) ─────────────────────────
+// La app YA NO es la que vigila el router: el VPS es el hub WireGuard y llega
+// al MikroTik por su IP de túnel (10.50.50.Y) aunque el teléfono esté apagado
+// o el túnel desconectado. Cada minuto se corre un ciclo:
+//     leer router → evaluar (./monitor_mikrotik.js) →
+//     guardar `monitor_vps/{uid}` (lo lee el panel) → push FCM
+// Las reglas son las mismas de la app: 2 lecturas para la WAN, 3 para
+// clientes/antenas, un solo aviso por caída + aviso de recuperación, y
+// "no pude leer" NUNCA se toma como "se cayó".
+const monitor = require('./monitor_worker');
+let monitorCorriendo = false;
+let monitorInicio = 0;
+// Un ciclo que se cuelgue (un `await` que nunca vuelve) dejaría el candado
+// tomado PARA SIEMPRE y el monitoreo 24/7 no volvería a correr nunca más.
+// Pasado este tope se libera el candado y el ciclo siguiente arranca normal.
+const MONITOR_MAX_MS = Number(process.env.MONITOR_MAX_MS || 300000);
+
+async function cicloMonitor(opciones) {
+  // Sin este candado, un ciclo lento (router que no contesta) se solaparía con
+  // el del minuto siguiente y multiplicaría las lecturas al router.
+  if (monitorCorriendo) {
+    const lleva = monitorInicio ? Date.now() - monitorInicio : 0;
+    if (lleva > MONITOR_MAX_MS) {
+      console.warn(
+        `[MONITOR] el ciclo anterior lleva ${Math.round(lleva / 1000)} s colgado; ` +
+          'libero el candado y arranco uno nuevo'
+      );
+    } else {
+      console.log('[MONITOR] el ciclo anterior sigue en curso, se salta este minuto');
+      return { saltado: true, enCursoMs: lleva };
+    }
+  }
+  monitorCorriendo = true;
+  monitorInicio = Date.now();
+  const t0 = Date.now();
+  try {
+    let messaging = null;
+    try { messaging = admin.messaging(); } catch (e) { messaging = null; }
+
+    const r = await monitor.ejecutarMonitor(
+      Object.assign(
+        {
+          db,
+          messaging,
+          rest: (host, usuario, clave, path, method, body, timeoutMs) =>
+            mikrotikRest(host, usuario, clave, path, method || 'GET', body, timeoutMs),
+        },
+        opciones || {}
+      )
+    );
+
+    const detalle = (r.resultados || [])
+      .map((x) => {
+        if (x.omitido) return `${x.uid}: omitido (${x.omitido})`;
+        if (!x.alcanzable) return `${x.uid}: router no responde`;
+        return `${x.uid}: ${x.salud} · ${x.resumen} · avisos=${x.avisos}`;
+      })
+      .join(' | ');
+    console.log(
+      `[MONITOR] ${r.operadores} operador(es) · alcanzables=${r.alcanzables} ` +
+        `inalcanzables=${r.inalcanzables} · alertas=${r.alertas} avisos=${r.avisos} ` +
+        `(${Date.now() - t0} ms)${detalle ? '\n          ' + detalle : ''}`
+    );
+    return r;
+  } catch (e) {
+    console.error('[MONITOR] error en el ciclo:', e.message);
+    return { error: e.message };
+  } finally {
+    monitorCorriendo = false;
+    monitorInicio = 0;
+  }
+}
+
+cron.schedule('* * * * *', () => {
+  cicloMonitor().catch(() => {});
+});
+
+// ── Endpoint manual del monitor (botón "Probar ahora" del panel) ─────────
+// GET http://5.161.88.42:3000/monitor/mikrotik?apikey=starkgo_admin_2025
+//     &uid=UID_DEL_OPERADOR   (opcional: solo ese operador)
+//     &avisar=0               (opcional: refresca el panel sin mandar push)
+// Sirve para comprobar el túnel en el momento, sin esperar al minuto.
+app.get('/monitor/mikrotik', async (req, res) => {
+  const { apikey, uid, avisar } = req.query;
+  if (apikey !== 'starkgo_admin_2025') {
+    return res.status(401).json({ error: 'No autorizado' });
+  }
+  const opciones = { forzar: true, avisar: avisar !== '0' && avisar !== 'false' };
+  if (uid) opciones.soloUid = String(uid);
+  const r = await cicloMonitor(opciones);
+  res.json({ ok: !r.error, resultado: r });
+});
+
 // ── Endpoint manual para probar desde navegador/Postman ─────────
 // GET http://5.161.88.42:3000/consumo/manual?apikey=starkgo_admin_2025
 app.get('/consumo/manual', async (req, res) => {
@@ -4942,7 +6504,135 @@ app.post('/admin/eliminar-operador', verificarTokenUsuario, async (req, res) => 
   }
 });
 
+// ── Conciliación automática de ePayco (segundo plano) ──
+// ePayco NO siempre avisa: si el cliente cierra el WebView, si el webhook se
+// pierde o si en el panel de ePayco se "actualiza" / "remueve" una transacción,
+// la app se quedaría con el estado viejo. Esta pasada revisa las órdenes
+// RECIENTES que tengan `refPayco` y:
+//   · pendientes / creadas → las ACTIVA si ePayco ya las acreditó
+//     (`activarMembresia` es idempotente: el mismo cobro no extiende dos veces);
+//   · PAGADAS → las marca REVERSADO si ePayco las reversó / anuló.
+// Acotada a propósito: pocas órdenes por vuelta, sólo de los últimos días y con
+// un candado para que no se pisen dos pasadas.
+let conciliandoEpayco = false;
+async function conciliarEpayco({ limite = 20, dias = 10 } = {}) {
+  const resumen = { revisadas: 0, activados: 0, reversados: 0, sinRef: 0 };
+  if (conciliandoEpayco) return resumen;
+  conciliandoEpayco = true;
+  try {
+    const cfg = await refrescarConfigEpayco();
+    const desde = Date.now() - dias * 24 * 3600 * 1000;
+    const snap = await db.collection('epayco_ordenes').limit(300).get();
+    const ordenes = snap.docs
+      .filter((d) => {
+        if (d.id.startsWith('pago_')) return false; // espejo de idempotencia
+        const o = d.data() || {};
+        // Sólo órdenes reales (con dueño y plan): hay documentos sueltos que se
+        // escriben como auditoría cuando ePayco no manda la factura.
+        if (!o.uid || !o.planId) return false;
+        if (String(o.estado || '').toUpperCase() === 'REVERSADO') return false;
+        const t = fechaAMs(o.creadoEn) || fechaAMs(o.actualizadoEn);
+        return t === 0 || t >= desde;
+      })
+      .sort(
+        (a, b) =>
+          (fechaAMs(b.data().actualizadoEn) || fechaAMs(b.data().creadoEn)) -
+          (fechaAMs(a.data().actualizadoEn) || fechaAMs(a.data().creadoEn))
+      )
+      .slice(0, limite);
+
+    for (const d of ordenes) {
+      const o = d.data() || {};
+      const factura = d.id;
+      const refPayco = String(o.refPayco || '').trim();
+      if (!refPayco) {
+        resumen.sinRef++;
+        continue;
+      }
+      resumen.revisadas++;
+      let det = null;
+      try {
+        det = await epaycoConsultarEstado(refPayco);
+      } catch (e) {
+        continue; // sin respuesta: se reintenta en la próxima vuelta
+      }
+      if (!det) continue;
+      const estadoAntes = String(o.estado || '').toUpperCase();
+
+      if (det.ok && estadoAntes !== 'PAGADO') {
+        const fecha = await epaycoActivarTransaccion(
+          {
+            x_id_invoice: factura,
+            x_extra3: factura,
+            x_ref_payco: refPayco,
+            x_cod_response: det.codigo || '1',
+            x_transaction_id: det.transaccionId || '',
+            x_amount: det.monto || '',
+            x_currency_code: det.moneda || '',
+          },
+          cfg,
+          'conciliacion-auto'
+        );
+        if (fecha || o.activado === true) {
+          await db
+            .collection('epayco_ordenes')
+            .doc(factura)
+            .set(
+              {
+                activado: true,
+                activadoEn: admin.firestore.Timestamp.now(),
+                activadoPor: 'conciliacion-auto',
+              },
+              { merge: true }
+            );
+        }
+        if (fecha) resumen.activados++;
+        continue;
+      }
+
+      if (!det.ok && estadoAntes === 'PAGADO') {
+        const vig = await epaycoRevisarVigencia(factura, o, cfg, 0);
+        if (vig === 'reversado') resumen.reversados++;
+      }
+    }
+
+    if (resumen.activados || resumen.reversados || resumen.sinRef) {
+      console.log(
+        `[EPAYCO] Conciliación automática → revisadas=${resumen.revisadas} ` +
+          `activados=${resumen.activados} reversados=${resumen.reversados} ` +
+          `sinRefPayco=${resumen.sinRef}`
+      );
+    }
+  } finally {
+    conciliandoEpayco = false;
+  }
+  return resumen;
+}
+
 console.log('[ADMIN] Endpoint cargado — POST /admin/eliminar-operador (borra cuenta + todos sus datos)');
+
+// ⏱️ Conciliación periódica de ePayco (cada 15 min por defecto).
+//   · Se puede cambiar con `EPAYCO_CONCILIA_MIN` (mínimo 5).
+//   · Se puede apagar desde `config_pagos/epayco.conciliarAuto = false`.
+{
+  const cada = Math.max(5, Number(process.env.EPAYCO_CONCILIA_MIN || 15)) * 60 * 1000;
+  const activo = process.env.EPAYCO_CONCILIAR_AUTO === undefined
+    ? true
+    : aBool(process.env.EPAYCO_CONCILIAR_AUTO);
+  if (activo) {
+    // Se espera 90 s para no competir con el arranque del servidor.
+    setTimeout(() => {
+      const pasada = () =>
+        refrescarConfigEpayco()
+          .then((cfg) => (cfg && cfg.conciliarAuto === false ? null : conciliarEpayco()))
+          .catch((e) => console.warn('[EPAYCO] Conciliación:', e.message));
+      pasada();
+      const t = setInterval(pasada, cada);
+      if (t.unref) t.unref();
+      console.log(`[EPAYCO] Conciliación automática activa cada ${cada / 60000} min`);
+    }, 90 * 1000).unref?.();
+  }
+}
 
 app.listen(3000, () => console.log('StarkGo API puerto 3000 v2.8 - lista'));
 
@@ -4957,9 +6647,12 @@ app.listen(3000, () => console.log('StarkGo API puerto 3000 v2.8 - lista'));
 // error aunque el túnel estuviera perfecto.
 // Si tampoco responde por 80, **rechaza** (igual que antes), así los endpoints
 // que la usan conservan su manejo de error.
-function mikrotikRest(host, usuario, clave, path, method, body) {
+function mikrotikRest(host, usuario, clave, path, method, body, timeoutMs) {
   const auth = Buffer.from(`${usuario}:${clave}`).toString('base64');
   const payload = body ? JSON.stringify(body) : null;
+  // El monitor 24/7 le pasa un timeout corto al "¿está vivo?" para que los
+  // operadores con el túnel caído no frenen el ciclo; el resto usa 10 s.
+  const espera = Number(timeoutMs) > 0 ? Number(timeoutMs) : 10000;
 
   const intento = (puerto) => new Promise((resolve, reject) => {
     const transporte = puerto === 443 ? https : http;
@@ -4981,7 +6674,7 @@ function mikrotikRest(host, usuario, clave, path, method, body) {
     });
     req.on('error', reject);
     // Sin timeout, un puerto que no contesta dejaba la promesa colgada.
-    req.setTimeout(10000, () => req.destroy(new Error(`timeout en ${host}:${puerto}`)));
+    req.setTimeout(espera, () => req.destroy(new Error(`timeout en ${host}:${puerto}`)));
     if (payload) req.write(payload);
     req.end();
   });
@@ -5698,11 +7391,14 @@ async function wgIpSiguienteLibre() {
     if (ip.startsWith(`${WG_POOL}.`)) usadas.add(ip);
   });
   // IPs de túnel reservadas para MikroTik (generadas desde la app en
-  // config_mikrotik.mikrotikTunelIp). Se excluyen para nunca chocar.
+  // config_mikrotik.mikrotikTunelIp / mikrotikTunelIpAsignada). Se excluyen
+  // para nunca chocar.
   try {
     const cfg = await db.collection('config_mikrotik').get();
     cfg.docs.forEach(d => {
-      const ip = String(d.data().mikrotikTunelIp || '').trim();
+      const ip = String(
+        d.data().mikrotikTunelIpAsignada || d.data().mikrotikTunelIp || ''
+      ).trim();
       if (ip.startsWith(`${WG_POOL}.`)) usadas.add(ip);
     });
   } catch (e) {
@@ -5734,7 +7430,10 @@ async function wgIpTunelEnUso(ip, uid, publicKey) {
     const cfg = await db.collection('config_mikrotik').get();
     for (const d of cfg.docs) {
       if (d.id === uid) continue;
-      if (String(d.data().mikrotikTunelIp || '').trim() === ip) return true;
+      const ipd = String(
+        d.data().mikrotikTunelIpAsignada || d.data().mikrotikTunelIp || ''
+      ).trim();
+      if (ipd === ip) return true;
     }
     const conf = wgLeer(WG_CONF);
     // Cada bloque [Peer] tiene su PublicKey y su AllowedIPs.
@@ -5829,12 +7528,66 @@ async function wgRegenerarConf() {
   wgEscribir(WG_CONF, partes.join('\n').trimEnd() + '\n');
 }
 
+// ── FORWARD + NAT (lo que hacía que "el túnel esté arriba pero no cargue") ───
+// ufw viene con `DEFAULT_FORWARD_POLICY="DROP"`: la interfaz puede estar arriba
+// y el VPS hacer `ping` al peer (eso usa OUTPUT), pero un paquete que va de un
+// peer a otro —o del túnel a internet— se descarta en FORWARD. Estas reglas son
+// las que hacen que el celular llegue al MikroTik y que las subredes de antenas
+// salgan a internet. Siempre con `-C` antes de `-I`/`-A`: 100 % idempotente.
+function wgShOk(cmd) {
+  try {
+    execSync(cmd, { stdio: 'ignore', timeout: 15000 });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// Interfaz de salida (WAN): "default via 1.2.3.4 dev eth0 proto dhcp ..." → eth0
+function wgWan() {
+  const linea = wgSh('ip route show default');
+  const m = /\bdev\s+(\S+)/.exec(linea);
+  return m ? m[1] : '';
+}
+
+function wgAsegurarRegla(cadena, args) {
+  if (wgShOk(`iptables -C ${cadena} ${args}`)) return false; // ya estaba
+  return wgShOk(`iptables -I ${cadena} 1 ${args}`);
+}
+
+// El MASQUERADE lleva `-o <WAN>` a propósito: sin eso también NATearía el
+// tráfico del propio túnel (10.50.50.0/24 → wg0) y rompería el peer→peer.
+function wgAsegurarNat(red, wan) {
+  if (!red || !wan) return false;
+  if (wgShOk(`iptables -t nat -C POSTROUTING -s ${red} -o ${wan} -j MASQUERADE`)) return false;
+  return wgShOk(`iptables -t nat -A POSTROUTING -s ${red} -o ${wan} -j MASQUERADE`);
+}
+
+// Deja reenvío + NAT listos para la red del túnel y las subredes de antenas.
+// Devuelve { wan, cambios } para poder mostrarlo en el log / diag.
+function wgGarantizarReenvio(subredes) {
+  const wan = wgWan();
+  const cambios = [];
+  if (wgAsegurarRegla('FORWARD', `-i ${WG_IFACE} -j ACCEPT`)) cambios.push(`FORWARD -i ${WG_IFACE}`);
+  if (wgAsegurarRegla('FORWARD', `-o ${WG_IFACE} -j ACCEPT`)) cambios.push(`FORWARD -o ${WG_IFACE}`);
+  const redes = [`${WG_POOL}.0/24`, ...(subredes || [])]
+    .map((r) => (r ? wgSubredValida(r) : null))
+    .filter(Boolean);
+  for (const red of new Set(redes)) {
+    if (wgAsegurarNat(red, wan)) cambios.push(`NAT ${red} → ${wan}`);
+  }
+  if (cambios.length) console.log('[WG] Reenvío asegurado:', cambios.join(' · '));
+  return { wan, cambios };
+}
+
+
 // Garantiza que el VPS pueda enrutar hacia la subred de antenas de la empresa:
 //  · ip_forward = 1 (reenvío de paquetes del túnel)
 //  · ruta 10.10.x.0/24 → dev wg0 (con Table=off wg-quick NO agrega rutas solas)
 function wgGarantizarRutas(subred) {
   wgSh('sysctl -w net.ipv4.ip_forward=1');
   if (subred) wgSh(`ip route replace ${subred} dev ${WG_IFACE}`);
+  wgGarantizarReenvio([subred]);
 }
 
 // Normaliza y valida una subred declarada por el usuario ("192.168.10.0/24").
@@ -5938,12 +7691,52 @@ app.get('/wg/info', async (req, res) => {
     const conf = wgLeer(WG_CONF);
     const port = (conf.match(/ListenPort\s*=\s*(\d+)/) || [])[1] || '1234';
     const host = (req.headers.host || '').split(':')[0] || '5.161.88.42';
+    // ── Estado del peer de ESTA cuenta (v3.0) ──────────────────────────────
+    // La app compara esto con su configuración guardada: si `miIp` no es la IP
+    // que tiene en `vpn_config.address`, o si `miPeerEnWg0` es false (el VPS
+    // perdió el peer: wg0 se reinició sin wg-quick, se borró a mano, etc.),
+    // vuelve a llamar a /wg/register antes de guardar. Sin esto el teléfono
+    // quedaba con una IP vieja y el VPS descartaba su tráfico para siempre.
+    let miIp = null;
+    let miPublicKey = null;
+    let miPeerEnWg0 = null;
+    let miPeerRegistrado = null;
+    let miRedAntenas = null;
+    try {
+      const cfg = await obtenerConfigDesdeApikey(apikey);
+      if (cfg) {
+        const uid = cfg.propietarioUid;
+        const mios = await db
+          .collection('wg_peers')
+          .where('propietarioUid', '==', uid)
+          .get();
+        miPeerRegistrado = !mios.empty;
+        if (!mios.empty) {
+          miIp = String(mios.docs[0].data().ip || '').trim() || null;
+          miPublicKey = wgPublicKeyDeDoc(mios.docs[0]) || null;
+          const vivos = wgSh(`wg show ${WG_IFACE} peers`)
+            .split('\n')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          miPeerEnWg0 = !!miPublicKey && vivos.includes(miPublicKey);
+        }
+        const cfgDoc = await db.collection('vpn_config').doc(uid).get();
+        miRedAntenas = cfgDoc.exists ? cfgDoc.data().redAntenas || null : null;
+      }
+    } catch (e) {
+      console.error('[WG] /wg/info estado del peer:', e.message);
+    }
     res.json({
       ok: true,
       serverPublicKey: serverPub,
       listenPort: Number(port),
       endpoint: `${host}:${port}`,
       pool: WG_POOL,
+      miIp, // IP del túnel que el VPS tiene registrada para esta cuenta
+      miPublicKey, // PublicKey del peer registrado (null = sin peer)
+      miPeerEnWg0, // ¿está aplicado en la interfaz viva? (null = sin peer)
+      miPeerRegistrado, // ¿la cuenta tiene peer en wg_peers? (null = desconocido)
+      redAntenas: miRedAntenas,
     });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -6028,6 +7821,14 @@ app.get('/wg/diag', async (req, res) => {
       ? rutas.split('\n').find((l) => l.trim().startsWith(`${redAntenas.split('/')[0]}/`)) || null
       : null;
     const ipForward = wgSh('sysctl -n net.ipv4.ip_forward');
+    // ¿Está el VPS realmente reenviando entre peers? (lo que rompe ufw)
+    const wan = wgWan();
+    const forwardEntrada = wgShOk(`iptables -C FORWARD -i ${WG_IFACE} -j ACCEPT`);
+    const forwardSalida = wgShOk(`iptables -C FORWARD -o ${WG_IFACE} -j ACCEPT`);
+    const natSubred =
+      redAntenas && wan
+        ? wgShOk(`iptables -t nat -C POSTROUTING -s ${redAntenas} -o ${wan} -j MASQUERADE`)
+        : null;
     // Lo que uno miraría a mano por SSH, ya interpretado.
     const revisar = [];
     if (!pub) {
@@ -6087,12 +7888,25 @@ app.get('/wg/diag', async (req, res) => {
           '(ej. 10.10.15.0/24).'
       );
     }
+    if (!forwardEntrada || !forwardSalida) {
+      revisar.push(
+        `Falta el reenvío entre peers en el VPS (FORWARD ${WG_IFACE}): ufw lo deja en ` +
+          '`deny (routed)`, así que el celular no llega al MikroTik aunque el túnel esté arriba. ' +
+          `Se arregla en el VPS con: /usr/local/bin/wg-rutas.sh ${WG_IFACE}`
+      );
+    }
+    if (natSubred === false) {
+      revisar.push(
+        `Falta el NAT (MASQUERADE) de ${redAntenas} hacia ${wan}: las subredes de antenas no ` +
+          'salen a internet aunque el túnel funcione.'
+      );
+    }
     if (revisar.length === 0) {
       revisar.push('✅ Todo en orden: la API Key es válida y el peer del MikroTik está aplicado en el VPS.');
     }
     res.json({
       ok: true,
-      apiVersion: 'v2.8',
+      apiVersion: 'v3.0',
       apikeyValida: true,
       apikeyEnCache: enCache,
       uid,
@@ -6120,6 +7934,12 @@ app.get('/wg/diag', async (req, res) => {
         transferenciaTx,
         rutaSubred,
         ipForward,
+        reenvio: {
+          wan: wan || null,
+          forwardEntrada, // -i wg0 -j ACCEPT  (peer → otro peer / internet)
+          forwardSalida, // -o wg0 -j ACCEPT  (vuelta hacia el peer)
+          natSubred, // MASQUERADE de la subred de antenas hacia la WAN
+        },
       },
       peersDinamicos: (await db.collection('wg_peers').get()).size,
       revisar,
@@ -6130,7 +7950,11 @@ app.get('/wg/diag', async (req, res) => {
   }
 });
 
-// ── POST /wg/register — da de alta el peer del usuario con IP dinámica ──
+// ── POST /wg/register — da de alta el peer del usuario (IP fija por cuenta) ──
+// 🔒 Una sola IP por usuario autenticado:
+//   · Si la cuenta ya tiene un peer con IP, se REUTILIZA esa IP aunque la
+//     PublicKey sea nueva (app reinstalada / claves regeneradas).
+//   · Solo se toma la próxima libre del pool cuando la cuenta no tiene IP.
 app.post('/wg/register', async (req, res) => {
   const { apikey, publicKey, nombre } = req.body;
   const valida = await validarApikey(apikey);
@@ -6148,25 +7972,84 @@ app.post('/wg/register', async (req, res) => {
       const ip = existente.snap.data().ip;
       const cfgDoc = await db.collection('vpn_config').doc(uid).get();
       const red = cfgDoc.exists ? cfgDoc.data().redAntenas || null : null;
+      // ⚠️ FIX v3.0 — El doc puede existir en Firestore y el peer NO estar en la
+      // interfaz viva (wg0 se reinició / se levantó sin wg-quick, alguien borró
+      // el peer con `wg set … remove`, o quedó fuera tras un redeploy). Antes se
+      // respondía `ok` sin tocar wg0: el teléfono mostraba
+      // "✅ Peer registrado en el VPS" pero el VPS descartaba su handshake en
+      // silencio para siempre (síntoma: "Handshake did not complete after 5
+      // seconds" + "El MikroTik no contestó en 12 s"). Re-aplicar es idempotente
+      // y garantiza que el peer quede vivo cada vez que la app se registra.
+      try {
+        const pubReal = wgPublicKeyDeDoc(existente.snap);
+        await wgRegenerarConf();
+        wgAplicarPeer(pubReal, ip);
+        console.log(
+          `[WG] Peer existente RE-APLICADO en ${WG_IFACE}: uid=${uid} ip=${ip}`
+        );
+      } catch (e) {
+        console.error('[WG] No se pudo re-aplicar el peer existente:', e.message);
+      }
       return res.json({ ok: true, ip, address: `${ip}/32`, redAntenas: red, yaExistia: true });
     }
-    const ip = await wgIpSiguienteLibre();
-    if (!ip) return res.status(500).json({ error: 'Pool de IPs completo' });
+    // ── La IP es de la CUENTA, no del aparato ──────────────────────────
+    let ip = '';
+    let peerPrevio = null;
+    const propios = await db
+      .collection('wg_peers')
+      .where('propietarioUid', '==', uid)
+      .get();
+    for (const d of propios.docs) {
+      const ipd = String(d.data().ip || '').trim();
+      if (!ipd.startsWith(`${WG_POOL}.`)) continue;
+      ip = ipd;
+      peerPrevio = d;
+      break;
+    }
+    if (!ip) {
+      ip = await wgIpSiguienteLibre();
+      if (!ip) return res.status(500).json({ error: 'Pool de IPs completo' });
+    }
     // Subred de gestión/antenas del usuario (declarada por él o auto-asignada).
     const asignada = await wgAsignarSubred(uid);
     if (asignada.error) return res.status(409).json({ error: asignada.error });
     const redAntenas = asignada.red;
+    // Si la cuenta ya tenía un peer con OTRA clave, se da de baja: queda un
+    // solo peer por cuenta (la misma IP, con la clave nueva).
+    if (peerPrevio) {
+      const pubVieja = wgPublicKeyDeDoc(peerPrevio);
+      if (pubVieja && pubVieja !== publicKey) {
+        await peerPrevio.ref.delete();
+        wgSh(`wg set ${WG_IFACE} peer ${pubVieja} remove`);
+        console.log(
+          `[WG] Peer anterior del uid=${uid} reemplazado por clave nueva (misma IP ${ip})`
+        );
+      }
+    }
     await peerRef.set({
       publicKey,
       propietarioUid: uid,
       ip,
       nombre: String(nombre || 'Técnico').slice(0, 60),
-      creadoEn: admin.firestore.Timestamp.now(),
+      creadoEn: peerPrevio
+        ? peerPrevio.data().creadoEn || admin.firestore.Timestamp.now()
+        : admin.firestore.Timestamp.now(),
+      // La IP no se renueva: se deja registrado cuándo se fijó a la cuenta.
+      ipFijadaEn: admin.firestore.Timestamp.now(),
     });
     await wgRegenerarConf();
     wgAplicarPeer(publicKey, ip);
-    console.log(`[WG] Peer registrado uid=${uid} ip=${ip} red=${redAntenas}`);
-    res.json({ ok: true, ip, address: `${ip}/32`, redAntenas });
+    console.log(
+      `[WG] Peer registrado uid=${uid} ip=${ip} red=${redAntenas}` +
+        (peerPrevio ? ' (IP fija de la cuenta)' : '')
+    );
+    res.json({
+      ok: true,
+      ip,
+      address: `${ip}/32`,
+      redAntenas,
+      ipFijaDeLaCuenta: !!peerPrevio,
+    });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -6188,7 +8071,12 @@ app.post('/wg/register-mikrotik', async (req, res) => {
     return res.status(400).json({ error: 'PublicKey inválida' });
   }
   try {
-    let ip = String(cfg.mikrotikTunelIp || '').trim();
+    // 🔒 La IP del túnel es de la CUENTA: `mikrotikTunelIpAsignada` la fija la
+    // primera vez y este endpoint NO la cambia nunca (se reutiliza en cada
+    // re-registro). Solo se mueve si otro equipo ya la tenía (colisión).
+    let ip = String(
+      cfg.mikrotikTunelIpAsignada || cfg.mikrotikTunelIp || ''
+    ).trim();
     if (!ip || !ip.startsWith(`${WG_POOL}.`)) {
       return res.status(400).json({
         error: 'Primero generá la IP del túnel del MikroTik (Config. MikroTik).',
@@ -6247,6 +8135,12 @@ app.post('/wg/register-mikrotik', async (req, res) => {
           mikrotikPublicKey: publicKey,
           mikrotikRegistradoEn: admin.firestore.Timestamp.now(),
           mikrotikTunelIp: ip,
+          // Campo que amarra la IP a la cuenta: una vez escrito no se
+          // regenera (solo cambia si hubo colisión y el VPS la reasignó).
+          mikrotikTunelIpAsignada: ip,
+          ...(cfg.mikrotikTunelIpAsignada
+            ? {}
+            : { mikrotikTunelIpAsignadaEn: admin.firestore.Timestamp.now() }),
           subredLocal: red,
           ...(ipLocal ? { ipLocal: String(ipLocal).trim().slice(0, 40) } : {}),
         },
@@ -6325,6 +8219,29 @@ console.log('[WG] Endpoints dinámicos de WireGuard cargados ✅');
 //  (facturación general + cobros Starlinks)
 // ════════════════════════════════════════════════════════════════
 require('./mensajes');
+
+// ══════════════════════════════════════════════════════════════════════
+//  MANEJADOR DE ERRORES (último middleware, DESPUÉS de todas las rutas)
+//
+//  Sin esto, un error de Express devuelve HTML y la app sólo puede mostrar
+//  "No se pudo obtener respuesta (HTTP 500)". Así siempre responde JSON con
+//  el motivo, que es lo que la app sabe mostrar.
+// ══════════════════════════════════════════════════════════════════════
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  const esJson =
+    err && (err.type === 'entity.parse.failed' || err.type === 'entity.too.large');
+  const codigo = esJson ? 400 : err && err.statusCode ? err.statusCode : 500;
+  console.error(
+    `[API] ${req.method} ${req.originalUrl} → ${codigo}: ${err && err.message}`
+  );
+  if (res.headersSent) return res.end();
+  res.status(codigo).json({
+    error: esJson
+      ? 'La petición no se pudo leer (JSON inválido o demasiado grande).'
+      : 'Error interno del servidor. Probá de nuevo en un minuto.',
+  });
+});
 
 
 

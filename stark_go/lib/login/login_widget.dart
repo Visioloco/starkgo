@@ -12,6 +12,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'login_model.dart';
 export 'login_model.dart';
 
@@ -155,6 +156,11 @@ class _LoginWidgetState extends State<LoginWidget> with SingleTickerProviderStat
   final _formKey = GlobalKey<FormState>();
   bool _isLoading = false;
 
+  /// Versión real de la app (`versionName + versionCode` del paquete instalado,
+  /// que sale de `pubspec.yaml`). Nunca se escribe a mano: así el pie del login
+  /// no puede volver a quedar desactualizado.
+  String _appVersion = 'StarkGo ISP';
+
   late AnimationController _pulseCtrl;
   late Animation<double> _pulseAnim;
 
@@ -177,6 +183,23 @@ class _LoginWidgetState extends State<LoginWidget> with SingleTickerProviderStat
     ));
 
     WidgetsBinding.instance.addPostFrameCallback((_) => safeSetState(() {}));
+
+    _cargarVersionApp();
+  }
+
+  /// Lee `versionName` y `versionCode` del paquete instalado y arma el texto
+  /// del pie del login (`StarkGo ISP v2.6.1+36`). Si el plugin no está
+  /// disponible (web o tests) queda sólo el nombre.
+  Future<void> _cargarVersionApp() async {
+    try {
+      final info = await PackageInfo.fromPlatform();
+      final v = info.version.trim();
+      final b = info.buildNumber.trim();
+      if (!mounted || v.isEmpty) return;
+      setState(() => _appVersion = 'StarkGo ISP v$v${b.isEmpty ? '' : '+$b'}');
+    } catch (_) {
+      // Sin plugin: se mantiene el texto por defecto.
+    }
   }
 
   @override
@@ -931,7 +954,7 @@ class _LoginWidgetState extends State<LoginWidget> with SingleTickerProviderStat
         Container(width: 30, height: 1, color: Colors.white12),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: Text('StarkGo ISP v1.0.0+5', style: GoogleFonts.spaceGrotesk(color: Colors.white24, fontSize: 11)),
+          child: Text(_appVersion, style: GoogleFonts.spaceGrotesk(color: Colors.white24, fontSize: 11)),
         ),
         Container(width: 30, height: 1, color: Colors.white12),
       ]),

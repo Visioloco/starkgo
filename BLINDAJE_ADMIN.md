@@ -148,3 +148,4 @@ http://5.161.88.42:3000/cola/estado?apikey=TU_API_KEY
 | Portal de pago para morosos (usa los mismos `ip-binding`) | `PORTAL_MOROSOS.md` |
 | Cola con confirmación del VPS | `VPS_INSTRUCCIONES.md` (§5) |
 | Túnel WireGuard (para llegar al router a distancia) | `VPN_INSTRUCCIONES.md` |
+| 🚑 **El túnel se cayó / no hay SSH al VPS** | `RECUPERAR_TUNEL_CAIDO.md` |

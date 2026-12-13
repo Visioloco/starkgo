@@ -346,19 +346,31 @@ function construirComandos(pendientes) {
         if (!ip) return '';
         return `:if ([:len [/ip firewall address-list find where address="${ip}" and list="morosos"]] = 0) do={ /ip firewall address-list add list=morosos address="${ip}" comment="${nombre}" }`;
       }
-      // ✅ REACTIVAR: saca la IP SÓLO de la lista `morosos`.
+      // ✅ REACTIVAR (pago registrado): saca la IP SÓLO de la lista `morosos`.
       // OJO: antes el `find where` no filtraba la lista, así que borraba la IP
       // de TODAS las address-list (`morosos`, `starkgo`, `starkgo_admin`). Eso
       // hacía que, por ejemplo, cambiar los megas de un cliente moroso (que
       // encola un `desbloquear` del portal) lo dejara navegando otra vez.
+      //
+      // La IP manda. Pero el corte se guardó con la IP que tenía el cliente
+      // ESE día: si el DHCP de la antena le dio otra (o el pago se registró
+      // sin IP antena), borrar sólo por `address=` no sacaba nada y el cliente
+      // pagaba y seguía sin internet. Por eso queda un respaldo por `comment=`
+      // (el mismo `nombre` con el que se agregó a la lista) que SÓLO se usa
+      // cuando esa IP ya no está en `morosos`: así dos clientes con el mismo
+      // nombre nunca se desbloquean entre sí.
       if (c.accion === 'desbloquear') {
-        const buscar = ip
-          ? `address="${ip}" and list="morosos"`
-          : nombre
-            ? `comment="${nombre}" and list="morosos"`
-            : '';
-        if (!buscar) return '';
-        return `:if ([:len [/ip firewall address-list find where ${buscar}]] > 0) do={ /ip firewall address-list remove [find where ${buscar}] }`;
+        const porIp = ip ? `address="${ip}" and list="morosos"` : '';
+        const porNombre = nombre ? `comment="${nombre}" and list="morosos"` : '';
+        if (!porIp && !porNombre) return '';
+        const quitar = (buscar) =>
+          `:if ([:len [/ip firewall address-list find where ${buscar}]] > 0) do={ /ip firewall address-list remove [find where ${buscar}] }`;
+        if (!porIp) return quitar(porNombre);
+        if (!porNombre) return quitar(porIp);
+        return (
+          `${quitar(porIp)} ` +
+          `else={ ${quitar(porNombre)} }`
+        );
       }
       // Portal de pago para morosos: quitamos el "bypass" del hotspot para que
       // esa IP quede cautiva (ve el login/portal). Si no existe binding, no hace nada.

@@ -211,6 +211,70 @@ class NotificacionesService {
   }
 
   // ══════════════════════════════════════════════════════════
+  //  MONITOR MIKROTIK 24/7 (avisos del VPS por FCM)
+  // ══════════════════════════════════════════════════════════
+
+  /// Canal Android de los avisos del monitor del VPS.
+  ///
+  /// El VPS manda el push con `channelId = 'monitoreo_mikrotik'`. Si el teléfono
+  /// no tiene ese canal, Android lo crea con importancia normal y el aviso no
+  /// suena; por eso la app lo crea con importancia máxima al arrancar.
+  static const String canalMonitorMikrotik = 'monitoreo_mikrotik';
+
+  /// Crea el canal del monitor en Android (no-op en iOS/web).
+  Future<void> crearCanalMikrotik() async {
+    await init();
+    if (kIsWeb) return;
+    final android = _plugin
+        .resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin>();
+    if (android == null) return;
+    await android.createNotificationChannel(
+      const AndroidNotificationChannel(
+        canalMonitorMikrotik,
+        'Monitor MikroTik (24/7)',
+        description: 'Caídas y recuperaciones del servicio vigiladas por el VPS',
+        importance: Importance.max,
+        playSound: true,
+        enableVibration: true,
+      ),
+    );
+  }
+
+  /// Muestra una alerta del monitor con la misma pinta que el push del VPS.
+  Future<void> mostrarAlertaMikrotik({
+    required int id,
+    required String titulo,
+    required String cuerpo,
+  }) async {
+    await crearCanalMikrotik();
+    if (kIsWeb) return;
+    const androidDetails = AndroidNotificationDetails(
+      canalMonitorMikrotik,
+      'Monitor MikroTik (24/7)',
+      channelDescription:
+          'Caídas y recuperaciones del servicio vigiladas por el VPS',
+      importance: Importance.max,
+      priority: Priority.high,
+      icon: '@mipmap/launcher_icon',
+      color: Color(0xFFFF4D6D),
+      styleInformation: BigTextStyleInformation(''),
+    );
+    const iosDetails = DarwinNotificationDetails(
+      presentAlert: true,
+      presentBadge: true,
+      presentSound: true,
+    );
+    await _plugin.show(
+      id,
+      titulo,
+      cuerpo,
+      const NotificationDetails(android: androidDetails, iOS: iosDetails),
+    );
+    debugPrint('🔔 Alerta MikroTik mostrada → id=$id | $titulo');
+  }
+
+  // ══════════════════════════════════════════════════════════
   //  NOTIFICACIONES DE PAGO (éxito / fallo / en revisión)
   //  ids fijos: si llega otra igual, se reemplaza (no se acumulan)
   // ══════════════════════════════════════════════════════════

@@ -8,6 +8,7 @@ import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import 'package:stark_go/services/antenas_service.dart';
+import 'package:stark_go/services/mikrotik_panel_service.dart';
 import 'package:stark_go/services/notificaciones_service.dart';
 import 'package:stark_go/services/vpn_controller.dart';
 import 'package:stark_go/services/vps_service.dart';
@@ -18,6 +19,7 @@ import 'antena_webview_page.dart';
 import 'config_vpn_widget.dart';
 import 'guia_vpn_page.dart';
 import 'mikrotik_webview_page.dart';
+import 'panel_mikrotik_page.dart';
 import 'package:stark_go/pages/ConfigMikroTik/config_mikro_tik_widget.dart';
 
 // ══════════════════════════════════════════════════════════════
@@ -123,6 +125,14 @@ class _VpnWidgetState extends State<VpnWidget> {
 
   String? get _uid => FirebaseAuth.instance.currentUser?.uid;
 
+  // ── Vigía de antenas (alertas de apagada / reiniciada) ──
+  // Mientras esta pantalla está abierta y el túnel arriba, el
+  // MikrotikPanelService lee el router cada 20 s y avisa por
+  // notificación local cuando una antena se cae o se reinicia.
+  StreamSubscription<List<AntenaModel>>? _vigiaAntenasSub;
+  StreamSubscription<PanelSnapshot>? _vigiaPanelSub;
+  bool _vigiaOn = false;
+
   @override
   void initState() {
     super.initState();
@@ -133,6 +143,7 @@ class _VpnWidgetState extends State<VpnWidget> {
         if (s != VpnStatus.error) _lastError = null;
       });
       _syncNotifTunel();
+      _syncVigia();
     });
     _cargarRedAntenas();
     _iniciar();
@@ -141,8 +152,42 @@ class _VpnWidgetState extends State<VpnWidget> {
   @override
   void dispose() {
     _sub.cancel();
+    _vigiaAntenasSub?.cancel();
+    _vigiaPanelSub?.cancel();
+    MikrotikPanelService.instance.detener(quien: this);
     _buscarCtrl.dispose();
     super.dispose();
+  }
+
+  /// Arranca / para el **vigía de antenas**.
+  ///
+  /// Con el túnel conectado lee el router cada 20 s (lejos del 2 s del panel)
+  /// y manda notificación local cuando una antena pasa a apagada, vuelve, o
+  /// se reinicia. No bloquea nada: si falla, solo escribe en el log.
+  void _syncVigia() {
+    final debeEstar = _status == VpnStatus.connected && !kIsWeb;
+    if (debeEstar && !_vigiaOn) {
+      _vigiaOn = true;
+      final uid = _uid;
+      if (uid != null) {
+        _vigiaAntenasSub?.cancel();
+        _vigiaAntenasSub =
+            AntenasService.antenasStream(uid: uid).listen((lista) {
+          MikrotikPanelService.instance.actualizarAntenas(lista);
+        });
+      }
+      _vigiaPanelSub?.cancel();
+      _vigiaPanelSub = MikrotikPanelService.instance
+          .iniciar(quien: this, intervalo: const Duration(seconds: 20))
+          .listen((_) {});
+    } else if (!debeEstar && _vigiaOn) {
+      _vigiaOn = false;
+      _vigiaAntenasSub?.cancel();
+      _vigiaAntenasSub = null;
+      _vigiaPanelSub?.cancel();
+      _vigiaPanelSub = null;
+      MikrotikPanelService.instance.detener(quien: this);
+    }
   }
 
   /// Muestra/oculta la notificación persistente según el estado del túnel.
@@ -402,6 +447,11 @@ class _VpnWidgetState extends State<VpnWidget> {
                     else ...[
                       _buildStatusCard(),
                       const SizedBox(height: 12),
+                      // 🎮 Panel en vivo del MikroTik (RAM/CPU/WAN + antenas).
+                      // Se conecta solo con las credenciales guardadas cuando
+                      // el túnel está arriba. Ver panel_mikrotik_page.dart.
+                      _buildPanelBoton(),
+                      const SizedBox(height: 10),
                       _buildGuiaBoton(),
                       const SizedBox(height: 10),
                       // 📌 «IPs del MikroTik»: antes estaba en el menú lateral.
@@ -612,6 +662,62 @@ class _VpnWidgetState extends State<VpnWidget> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// Tarjeta **Panel del MikroTik**: abre el tablero en vivo (RAM, CPU, Mbps de
+  /// la WAN y estado de cada antena con avisos de apagada/reiniciada).
+  ///
+  /// No pide nada más: el panel reusa las credenciales de
+  /// `config_mikrotik/{uid}` y, si el túnel está conectado, entra por la IP
+  /// del túnel (10.50.50.Y) a la API 8728.
+  Widget _buildPanelBoton() {
+    return InkWell(
+      onTap: () => Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => const PanelMikrotikPage()),
+      ),
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: _C.surface,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: _C.primary.withOpacity(0.35)),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: _C.primary.withOpacity(0.12),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Icon(Icons.monitor_heart_rounded,
+                  color: _C.primary, size: 20),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Panel en vivo del MikroTik',
+                      style: GoogleFonts.spaceGrotesk(
+                          color: _C.textPri,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 2),
+                  Text(
+                      'RAM · CPU · Mbps de la WAN · antenas caídas o reiniciadas',
+                      style: GoogleFonts.spaceGrotesk(
+                          color: _C.textSec, fontSize: 11)),
+                ],
+              ),
+            ),
+            const Icon(Icons.chevron_right_rounded, color: _C.textSec, size: 20),
+          ],
+        ),
       ),
     );
   }

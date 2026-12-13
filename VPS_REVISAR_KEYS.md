@@ -12,7 +12,7 @@
 ```bash
 # a) ¿Qué versión corre y qué endpoints trae? (no necesita key)
 curl -s http://5.161.88.42:3000/
-# ✅ {"status":"StarkGo API v2.8","endpoints_wireguard":["/wg/info","/wg/diag",...]}
+# ✅ {"status":"StarkGo API v3.0","endpoints_wireguard":["/wg/info","/wg/diag",...]}
 # ❌ si dice v2.5/2.6/2.7 o NO aparece "/wg/diag" → falta subir index.js (ver §7)
 
 # b) ¿Tu API Key es válida en el VPS y cómo está tu MikroTik?
@@ -86,7 +86,7 @@ Lo que tenés que ver:
 
 | Línea en el log | Qué significa |
 |---|---|
-| `StarkGo API puerto 3000 v2.8 - lista` | El servicio arrancó con el `index.js` nuevo |
+| `StarkGo API puerto 3000 v3.0 - lista` | El servicio arrancó con el `index.js` nuevo |
 | `[Auth] N apikeys validas en cache` | El VPS leyó Firestore y tiene N claves distintas (una por empresa). Si dice `0` → **no pudo leer Firestore** (credenciales) |
 | `[WG] MikroTik registrado uid=… ip=10.50.50.15 red=10.10.15.0/24` | Tu registro del MikroTik **llegó y se aplicó**. Esta línea solo la escribe el endpoint `/wg/register-mikrotik` |
 | `[WG] Comando falló: wg set wg0 peer …` | El peer se guardó en el archivo pero **no** se aplicó en vivo (interfaz caída): ver §4 |
@@ -379,7 +379,7 @@ scp functions/index.js root@5.161.88.42:/root/starkgo/functions/index.js
 
 # 2) En el VPS: reiniciar y verificar
 cd /root/starkgo/functions && npm install && pm2 restart starkgo-api
-curl -s http://5.161.88.42:3000/ | grep -o '"status":"[^"]*"'      # v2.8
+curl -s http://5.161.88.42:3000/ | grep -o '"status":"[^"]*"'      # v3.0
 curl -s http://5.161.88.42:3000/ | grep -o "/wg/diag"               # aparece
 ```
 

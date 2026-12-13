@@ -1,4 +1,5 @@
 import 'package:stark_go/services/vps_service.dart';
+import 'package:stark_go/services/velocidad_utils.dart';
 import 'package:stark_go/services/finanzas_cobros_service.dart';
 import 'package:stark_go/services/pago_mensaje.dart';
 
@@ -306,22 +307,39 @@ class _RegistrarPagoWidgetState extends State<RegistrarPagoWidget> {
   }
 
   // ── Desbloquear en MikroTik — apikey dinámico vía VpsService ──
-  Future<void> _desbloquearVPS() async {
+  //
+  // El pago tiene que sacar al cliente de la address-list `morosos` y (si el
+  // portal de pago está encendido) devolverle el bypass del hotspot. Devuelve
+  // `false` cuando el VPS no confirmó, para avisarle al que cobró: antes se
+  // ignoraba la respuesta, el pago quedaba guardado y el cliente seguía sin
+  // internet sin que nadie se enterara.
+  Future<bool> _desbloquearVPS() async {
     try {
       final clienteSnap = await widget.refcliente!.get();
-      if (!clienteSnap.exists) return;
+      if (!clienteSnap.exists) return false;
       final clienteData = clienteSnap.data() as Map<String, dynamic>;
       final String ip = (clienteData['ipatn'] ?? '').toString().trim();
-      final String nombre =
-          '${clienteData['nombre'] ?? ''} ${clienteData['apellido'] ?? ''}'
-              .trim();
-      if (ip.isEmpty) {
-        debugPrint('[StarkGo] Sin IP antena, VPS omitido.');
-        return;
+      // Mismo nombre que usa el corte en Detalle cliente: el `comment=` de la
+      // address-list tiene que coincidir para que el VPS pueda borrar el corte
+      // aunque el DHCP le haya cambiado la IP a la antena.
+      final String nombre = nombreCola(
+        (clienteData['nombre'] ?? '').toString(),
+        (clienteData['apellido'] ?? '').toString(),
+      );
+      if (nombre.isEmpty) {
+        debugPrint('[StarkGo] Cliente sin nombre, no se puede desbloquear.');
+        return false;
       }
-      await VpsService.cambiarStatus(status: 'activo', ip: ip, nombre: nombre);
+      // OJO: si no hay IP antena NO se sale. El VPS borra el corte por
+      // `comment=`; salir acá dejaba al cliente pagando y bloqueado.
+      if (ip.isEmpty) {
+        debugPrint('[StarkGo] Sin IP antena: se desbloquea por nombre.');
+      }
+      return await VpsService.cambiarStatus(
+          status: 'activo', ip: ip, nombre: nombre);
     } catch (e) {
       debugPrint('[StarkGo] Error en _desbloquearVPS: $e');
+      return false;
     }
   }
 
@@ -413,7 +431,7 @@ class _RegistrarPagoWidgetState extends State<RegistrarPagoWidget> {
           status: 'activo', ultimoPago: DateTime.now()));
 
       // 3. Desbloquear en MikroTik (apikey dinámico desde config_mikrotik/{uid})
-      await _desbloquearVPS();
+      final bool vpsOk = await _desbloquearVPS();
 
       // 4. Enviar WhatsApp comprobante (incluye el comentario opcional)
       await _enviarWhatsappEvolution(
@@ -425,6 +443,21 @@ class _RegistrarPagoWidgetState extends State<RegistrarPagoWidget> {
         metodoPago: metodoPago,
         comentario: _model.textController4.text,
       );
+
+      // 5. Si el MikroTik no confirmó la reactivación, avisar al que cobró
+      //    (el pago y el estado `activo` ya quedaron guardados).
+      if (!vpsOk && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(
+                'Pago guardado, pero el MikroTik no confirmó el desbloqueo.\n'
+                'Revisá la conexión del VPS o abrí Detalle cliente → Reactivar.',
+                style: GoogleFonts.spaceGrotesk(color: Colors.white)),
+            backgroundColor: _C.warning,
+            duration: const Duration(seconds: 8),
+            behavior: SnackBarBehavior.floating,
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12))));
+      }
 
       if (mounted) context.pushNamed(HomeWidget.routeName);
     } catch (e) {

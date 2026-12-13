@@ -197,7 +197,7 @@ wg show wg0                             # peers activos
 ```bash
 # 1) Versión + endpoints del VPS (NO necesita apikey):
 curl -s http://5.161.88.42:3000/
-# ✅ Esperado: {"status":"StarkGo API v2.8","endpoints_wireguard":["/wg/info","/wg/diag",...],"colas_activas":{...}}
+# ✅ Esperado: {"status":"StarkGo API v3.0","endpoints_wireguard":["/wg/info","/wg/diag",...],"colas_activas":{...}}
 # ❌ Si dice "v2.5" o NO aparece "endpoints_wireguard" → el VPS tiene el index.js
 #    viejo: subir functions/index.js y reiniciar el servicio.
 # ❌ Si NO aparece "/wg/diag" → es v2.7 o anterior: ver VPS_REVISAR_KEYS.md §8.
@@ -214,9 +214,9 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST \
 |---|---|---|
 | `El VPS no tiene el endpoint /wg/register-mikrotik (HTTP 404)` | `index.js` viejo en el VPS | Subir `functions/index.js` y reiniciar el servicio |
 | `must point to a document, but was "…/…"` (HTTP 500) | La Public Key tiene `/` y se usaba como id de documento en Firestore | Subir `functions/index.js` v2.6+: el peer se guarda con id seguro (base64url) y la clave real en el campo `publicKey` |
-| `No autorizado` / `El VPS rechazó la API Key (HTTP 401)` | La `vpsApiKey` guardada en `config_mikrotik/{uid}` no es la que se está enviando | Llenar la API Key y tocar **Guardar** antes de registrar; reintentar |
-| `Sin apikey: guardá la configuración del VPS primero` | `config_mikrotik/{uid}.vpsApiKey` vacío en Firestore | Cargar la API Key y guardar la config |
-| `Primero generá la IP del túnel del MikroTik` | Falta el paso previo | Tocar **Generar IP del túnel** (es obligatorio antes de registrar) |
+| `No autorizado` / `El VPS rechazó la API Key (HTTP 401)` | La `vpsApiKey` guardada en `config_mikrotik/{uid}` no es la que se está enviando (o el VPS tiene un `index.js` viejo) | Abrir *Config. MikroTik* (la clave se carga sola y es fija) y reintentar; si sigue, subir `index.js` **v3.0+** |
+| `Sin apikey: guardá la configuración del VPS primero` | `config_mikrotik/{uid}.vpsApiKey` vacío porque la cuenta nunca abrió *Config. MikroTik* | Abrir *Config. MikroTik* → la clave se crea sola → **Guardar** |
+| `Primero generá la IP del túnel del MikroTik` | Falta el paso previo | Tocar **Generar IP del túnel** (una sola vez: es obligatorio antes de registrar y después queda fija) |
 | `La subred … ya está en uso por otra empresa` | Otra empresa declaró esa misma red | Declarar otra red o encender el switch **netmap** |
 | `No se pudo contactar al VPS (…)` | Sin internet, VPS caído o puerto 3000 cerrado | Revisar conexión y que el servicio Node esté arriba |
 
@@ -227,10 +227,14 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST \
 
 ### Flujo en la app
 
-1. **VPN · Antenas → ⚙️ → Generar claves**.
+1. **VPN · Antenas → ⚙️ → Generar claves** (*una sola vez*: cuando ya hay
+   claves guardadas el botón desaparece; si cambiás de equipo usá *Borrar
+   configuración*, la IP del túnel se conserva).
 2. **"Registrar en el VPS (IP dinámica)"**: la app consulta `/wg/info`
    (autocompleta public key del servidor + endpoint), llama `/wg/register` con tu
    clave pública y el VPS asigna y aplica la próxima IP libre (ej. `10.50.50.6/32`).
+   **Esa IP queda fija para tu uid**: si volvés a registrar (otra clave, otro
+   equipo) el VPS reutiliza la misma y borra el peer viejo.
 3. Guardar → `vpn_config/{uid}` queda con `address` dinámica, `peerPublicKey`
    del VPS y `endpoint = 5.161.88.42:1234`.
 4. `AllowedIPs = 10.50.50.0/24, <tu subred de antenas>` → el teléfono alcanza el
@@ -338,7 +342,8 @@ Con el switch **"Uso NAT (netmap) para las antenas"** activado:
    - `MI SUBRED LOCAL (CIDR)` → `192.168.1.0/24` (tu red real)
    - `MI IP LOCAL / PUERTA DE ENLACE` → `192.168.1.1`
    - Switch **"Uso NAT (netmap) para las antenas"** → **ON**
-2. **Generar IP del túnel** → **Registrar en el VPS**.
+2. **Generar IP del túnel** (*sólo la primera vez*: después queda fija y la
+   tarjeta muestra **"IP fija"**) → **Registrar en el VPS**.
    *La app te autocompleta la IP del MikroTik con la virtual (`10.10.15.1`) y te
    muestra la subred del túnel asignada.*
 3. Copiá el comando **netmap** que aparece en la tarjeta y pegalo en tu MikroTik:
@@ -382,9 +387,11 @@ Con el switch **"Uso NAT (netmap) para las antenas"** activado:
 2. `flutter pub get`
 3. Correr en Android: `flutter run`
 4. Home → menú → **VPN · Antenas** → **⚙️ (Configurar)** → completar:
-   - **Generar claves**
+   - **Generar claves** (una sola vez por cuenta: cuando ya hay claves el
+     botón desaparece y quedan en solo-lectura)
    - **Registrar en el VPS** (asigna la IP dinámica `10.50.50.x` y autocompleta
-     public key del servidor + endpoint)
+     public key del servidor + endpoint; si la cuenta ya tenía IP, reutiliza
+     **la misma**)
    - Guardar.
 5. Volver a **VPN · Antenas** → activar el switch.
 6. Con el túnel conectado, tocar una antena → se abre airOS (`http://10.10.15.x`).
