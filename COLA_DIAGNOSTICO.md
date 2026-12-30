@@ -98,6 +98,35 @@ RouterOS va a marcar la línea con error (en la terminal o en `/log print`).
    configurada, la app **abortaba** el poner en mora (el cliente seguía
    navegando). Ahora suspende igual y sólo avisa que no salió el mensaje.
 7. **Nuevo `GET /cola/diag`** + botón en la app para ver el comando exacto.
+8. **La ráfaga (burst) volvió, pero OPCIONAL y en su propia línea** (ver el
+   apartado siguiente). Sin ráfaga configurada, el comando es exactamente el
+   mismo de antes.
+
+### Ráfagas (burst): cómo quedaron (aditivo, a prueba de `/import`)
+
+* La ráfaga **ya no viaja dentro del mismo `set` que el `max-limit`**. La
+  línea crítica `/queue simple set ... max-limit=subida/bajada` queda
+  **idéntica** a como estaba; sólo si la velocidad tiene ráfaga se agrega
+  **una segunda línea**, envuelta en `:do { } on-error={ :log warning ... }`.
+  Si el router la rechaza (versión vieja, valores raros), se pierde la ráfaga
+  pero **nunca** los megas, la address-list `morosos` ni los bindings.
+* `burst-time` se manda **`N/N`** (subida/bajada). El bug original era
+  `burst-time=8`: RouterOS pedía "expected value of download-burst-time" y eso
+  cortaba el `/import` **completo**. Ahora se valida `1..3600` entero, sin
+  unidad, y se repite en los dos lados.
+* `burst-limit` y `burst-threshold` son `subida/bajada` igual que `max-limit`,
+  y se descartan si no cumplen lo que exige RouterOS:
+  `burst-limit ≥ max-limit` y `0 < umbral < burst-limit`.
+* La ráfaga es **por velocidad**: Firestore `velocidades/{uid}` →
+  `perfiles["2M/10M"] = { burstSubida, burstBajada, umbralSubida, umbralBajada, tiempo }`
+  (mismo formato de la versión anterior, así que las ráfagas viejas se leen).
+  Una velocidad sin perfil = cola sólo con `max-limit`.
+* En la app: **Config. MikroTik → Velocidades MikroTik** tiene el switch
+  *Ráfaga (burst) de esta velocidad* al agregar y al editar. Los valores se
+  validan contra la velocidad que se está guardando (mismos límites que el
+  VPS), y la tarjeta de cada velocidad muestra la ráfaga aplicada o
+  *"Sin ráfaga"*.
+
 
 ## 4. Pasos para probarlo
 
@@ -195,6 +224,6 @@ confirmación (`/cola/ack`), así que el VPS deja de reintentar ese lote.
 ## 6. Tests
 
 ```bash
-cd functions && npm test      # 31 tests (comandos, cola, ack, validaciones, diagnóstico)
-cd stark_go && flutter test   # incluye velocidad_utils_test.dart (14 tests)
+cd functions && npm test      # comandos, cola, ack, ráfagas, validaciones, diagnóstico
+cd stark_go && flutter test   # incluye velocidad_utils_test.dart (velocidad + ráfaga)
 ```

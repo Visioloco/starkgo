@@ -23,6 +23,7 @@ import 'package:stark_go/widgets/day_background.dart';
 import 'package:stark_go/pages/reporte_consumo/reporte_consumo_widget.dart';
 import 'package:stark_go/pages/completar_perfil/completar_perfil_widget.dart';
 import 'package:stark_go/pages/finanzas/finanzas_widget.dart';
+import 'package:stark_go/services/avatar_emote_service.dart';
 import 'package:stark_go/services/bienvenida_service.dart';
 import 'package:stark_go/services/dispositivo_service.dart';
 import 'package:stark_go/services/mora_automatica_service.dart';
@@ -1029,6 +1030,11 @@ class _HomeWidgetState extends State<HomeWidget> with TickerProviderStateMixin, 
       );
       if (data.isEmpty) return;
 
+      // Avatar del operador (emote elegido en Mi Perfil → user/{uid}.avatarEmote).
+      // Se aplica en cada entrada al Home para que el drawer lo pinte igual
+      // después de cerrar y volver a abrir la app.
+      AvatarEmoteService.instance.aplicarDesde(data);
+
       String tipo = '';
       final planMap = data['plan'];
       final planMembresia = (data['planMembresia'] ?? '').toString().toLowerCase();
@@ -2033,6 +2039,8 @@ class _HomeWidgetState extends State<HomeWidget> with TickerProviderStateMixin, 
         statusBarIconBrightness: Brightness.light,
         statusBarBrightness: Brightness.dark,
       ));
+      // El siguiente operador que entre no hereda el avatar del anterior.
+      AvatarEmoteService.instance.limpiar();
       await authManager.signOut();
       if (mounted) {
         context.goNamedAuth(LoginWidget.routeName, context.mounted);
@@ -2180,53 +2188,69 @@ class _HomeWidgetState extends State<HomeWidget> with TickerProviderStateMixin, 
                 child: FutureBuilder<DocumentSnapshot>(
                   future: _uid.isEmpty ? null : FirebaseFirestore.instance.collection('user').doc(_uid).get(),
                   builder: (context, snap) {
-                    final nombre =
-                        snap.hasData && snap.data!.exists ? (snap.data!.data() as Map<String, dynamic>)['nombre'] ?? 'Usuario' : 'Usuario';
+                    final datos = snap.hasData && snap.data!.exists ? snap.data!.data() as Map<String, dynamic> : null;
+                    final nombre = (datos?['nombre'] ?? 'Usuario').toString();
                     final inicial = nombre.isNotEmpty ? nombre[0].toUpperCase() : '?';
-                    return Row(children: [
-                      Container(
-                        width: 48,
-                        height: 48,
-                        decoration: BoxDecoration(
-                          color: AppColors.avatarNeutralBg,
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        child: Center(
-                          child: Text(
-                            inicial,
-                            style: GoogleFonts.spaceGrotesk(
-                              color: AppColors.avatarNeutralText,
-                              fontSize: 20,
-                              fontWeight: FontWeight.w800,
+                    // Avatar del operador: se escucha al servicio para que al
+                    // elegir un emote en Mi Perfil el drawer lo pinte al instante
+                    // (sin volver a leer Firestore). Sin emote → la inicial de
+                    // siempre. El valor guardado es `user/{uid}.avatarEmote`.
+                    return AnimatedBuilder(
+                      animation: AvatarEmoteService.instance,
+                      builder: (context, _) {
+                        final emote = AvatarEmoteService.instance.tieneEmote
+                            ? AvatarEmoteService.instance.emote
+                            : AvatarEmoteService.normalizar(datos?[AvatarEmoteService.kCampo]);
+                        return Row(children: [
+                          Container(
+                            width: 48,
+                            height: 48,
+                            decoration: BoxDecoration(
+                              color: emote.isEmpty ? AppColors.avatarNeutralBg : AppColors.neutralBg,
+                              borderRadius: BorderRadius.circular(14),
+                              border: emote.isEmpty ? null : Border.all(color: AppColors.cardBorder),
+                            ),
+                            child: Center(
+                              child: emote.isEmpty
+                                  ? Text(
+                                      inicial,
+                                      style: GoogleFonts.spaceGrotesk(
+                                        color: AppColors.avatarNeutralText,
+                                        fontSize: 20,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    )
+                                  // Sin GoogleFonts: los emojis los pinta el sistema.
+                                  : Text(emote, style: const TextStyle(fontSize: 26, height: 1.1)),
                             ),
                           ),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(nombre,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.spaceGrotesk(
-                                  color: AppColors.textPri,
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w800,
-                                )),
-                            const SizedBox(height: 2),
-                            Text(_nombreEmpresa.isEmpty ? 'Panel de gestión' : _nombreEmpresa,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.spaceGrotesk(color: AppColors.textMuted, fontSize: 11)),
-                          ],
-                        ),
-                      ),
-                      // ── Botón Día / Noche (estilo Telegram) ──
-                      const SizedBox(width: 8),
-                      ThemeToggleButton(boundaryKey: _temaBoundaryKey),
-                    ]);
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(nombre,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.spaceGrotesk(
+                                      color: AppColors.textPri,
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w800,
+                                    )),
+                                const SizedBox(height: 2),
+                                Text(_nombreEmpresa.isEmpty ? 'Panel de gestión' : _nombreEmpresa,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.spaceGrotesk(color: AppColors.textMuted, fontSize: 11)),
+                              ],
+                            ),
+                          ),
+                          // ── Botón Día / Noche (estilo Telegram) ──
+                          const SizedBox(width: 8),
+                          ThemeToggleButton(boundaryKey: _temaBoundaryKey),
+                        ]);
+                      },
+                    );
                   },
                 ),
               ),

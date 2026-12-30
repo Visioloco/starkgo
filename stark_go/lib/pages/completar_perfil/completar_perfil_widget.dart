@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:stark_go/services/avatar_emote_service.dart';
 import '../renovar_membresia/renovar_membresia_widget.dart';
 
 class _C {
@@ -41,6 +42,10 @@ class _CompletarPerfilWidgetState extends State<CompletarPerfilWidget> {
 
   bool _isLoading = false;
   bool _cargando = true;
+
+  // ── Avatar (emote del operador) ──
+  String _emote = '';
+  bool _guardandoEmote = false;
 
   // ── Datos de membresía ──
   String _planMembresia = '';
@@ -85,6 +90,7 @@ class _CompletarPerfilWidgetState extends State<CompletarPerfilWidget> {
           _apellidoCtrl.text = data['apellido'] ?? '';
           _telefonoCtrl.text = data['telefono'] ?? '';
           _email = data['email'] ?? '';
+          _emote = AvatarEmoteService.normalizar(data['avatarEmote']);
           _planMembresia = data['planMembresia'] ?? '';
           final ts = data['fechaVencimiento'];
           if (ts != null) {
@@ -106,6 +112,9 @@ class _CompletarPerfilWidgetState extends State<CompletarPerfilWidget> {
           }
           _cargando = false;
         });
+        // El mismo emote que pinta el drawer: si esta cuenta ya eligió uno,
+        // el servicio queda sincronizado aunque se llegue directo al perfil.
+        AvatarEmoteService.instance.aplicarDesde(data);
       } else {
         setState(() => _cargando = false);
       }
@@ -136,6 +145,37 @@ class _CompletarPerfilWidgetState extends State<CompletarPerfilWidget> {
       _showError('Error al guardar: $e');
     } finally {
       if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  /// Guarda el emote al instante (no espera a "Guardar cambios"): así el
+  /// drawer ya lo muestra al volver, sin tocar nombre/apellido/teléfono.
+  /// `emote = ''` ⇒ volver a la inicial del nombre.
+  Future<void> _seleccionarEmote(String emote) async {
+    if (_guardandoEmote) return;
+    final anterior = _emote;
+    if (emote == anterior) return;
+
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    if (uid.isEmpty) {
+      _showError('Sesión expirada. Vuelve a iniciar sesión.');
+      return;
+    }
+
+    setState(() {
+      _emote = emote;
+      _guardandoEmote = true;
+    });
+
+    final ok = await AvatarEmoteService.instance.guardar(uid: uid, emote: emote);
+    if (!mounted) return;
+    setState(() => _guardandoEmote = false);
+
+    if (ok) {
+      _showSuccess(emote.isEmpty ? 'Avatar restablecido' : 'Avatar actualizado');
+    } else {
+      setState(() => _emote = anterior);
+      _showError('No se pudo guardar el avatar. Revisa tu conexión.');
     }
   }
 
@@ -234,20 +274,25 @@ class _CompletarPerfilWidgetState extends State<CompletarPerfilWidget> {
                               .fadeIn(duration: 400.ms)
                               .slideY(begin: 0.06, end: 0, duration: 400.ms, curve: Curves.easeOut),
                           const SizedBox(height: 20),
+                          _buildAvatarCard()
+                              .animate()
+                              .fadeIn(duration: 400.ms, delay: 80.ms)
+                              .slideY(begin: 0.06, end: 0, duration: 400.ms, delay: 80.ms),
+                          const SizedBox(height: 20),
                           _buildPlanCard()
                               .animate()
-                              .fadeIn(duration: 400.ms, delay: 120.ms)
-                              .slideY(begin: 0.06, end: 0, duration: 400.ms, delay: 120.ms),
+                              .fadeIn(duration: 400.ms, delay: 160.ms)
+                              .slideY(begin: 0.06, end: 0, duration: 400.ms, delay: 160.ms),
                           const SizedBox(height: 20),
                           _buildDatosPersonales()
                               .animate()
-                              .fadeIn(duration: 400.ms, delay: 200.ms)
-                              .slideY(begin: 0.06, end: 0, duration: 400.ms, delay: 200.ms),
+                              .fadeIn(duration: 400.ms, delay: 240.ms)
+                              .slideY(begin: 0.06, end: 0, duration: 400.ms, delay: 240.ms),
                           const SizedBox(height: 24),
                           _buildBotonGuardar()
                               .animate()
-                              .fadeIn(duration: 400.ms, delay: 280.ms)
-                              .slideY(begin: 0.06, end: 0, duration: 400.ms, delay: 280.ms),
+                              .fadeIn(duration: 400.ms, delay: 320.ms)
+                              .slideY(begin: 0.06, end: 0, duration: 400.ms, delay: 320.ms),
                         ]),
                       ),
                     ),
@@ -359,7 +404,13 @@ class _CompletarPerfilWidgetState extends State<CompletarPerfilWidget> {
                     BoxShadow(color: _C.primary.withOpacity(0.4), blurRadius: 12, offset: const Offset(0, 4)),
                   ],
                 ),
-                child: const Icon(Icons.person_rounded, color: Colors.white, size: 26),
+                child: Center(
+                  // Sin emote: el ícono de siempre. Con emote: el "rostro" elegido.
+                  // (Text sin GoogleFonts: los emojis los pinta el sistema.)
+                  child: _emote.isEmpty
+                      ? const Icon(Icons.person_rounded, color: Colors.white, size: 26)
+                      : Text(_emote, style: const TextStyle(fontSize: 28, height: 1.1)),
+                ),
               ),
               const SizedBox(width: 14),
               Expanded(
@@ -422,6 +473,127 @@ class _CompletarPerfilWidgetState extends State<CompletarPerfilWidget> {
         const SizedBox(height: 2),
         Text(label, style: GoogleFonts.dmSans(color: Colors.white38, fontSize: 9.5), textAlign: TextAlign.center),
       ]),
+    );
+  }
+
+  /// Letra que se pinta cuando el operador no elige ningún emote.
+  String get _inicialNombre {
+    final nombre = _nombreCtrl.text.trim();
+    if (nombre.isNotEmpty) return nombre[0].toUpperCase();
+    return '?';
+  }
+
+  String get _emoteActualLabel {
+    if (_emote.isEmpty) return 'Inicial ($_inicialNombre)';
+    final item = AvatarEmoteService.catalogo.firstWhere(
+      (e) => e.emoji == _emote,
+      orElse: () => const AvatarEmote('', 'Emote'),
+    );
+    return item.nombre.isEmpty ? _emote : '$_emote ${item.nombre}';
+  }
+
+  Widget _buildAvatarCard() {
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: Colors.white.withOpacity(0.05),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: Colors.white.withOpacity(0.1)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Container(
+              width: 32,
+              height: 32,
+              decoration: BoxDecoration(
+                color: _C.accent.withOpacity(0.15),
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: const Icon(Icons.emoji_emotions_rounded, color: _C.accent, size: 17),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('Avatar del operador',
+                    style: GoogleFonts.dmSans(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 2),
+                Text('Elige tu emote: se ve arriba del menú ☰ y en esta tarjeta.',
+                    style: GoogleFonts.dmSans(color: Colors.white38, fontSize: 11)),
+              ]),
+            ),
+            if (_guardandoEmote)
+              const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2, color: _C.accent),
+              ),
+          ]),
+          const SizedBox(height: 14),
+          Row(children: [
+            Text('Actual:', style: GoogleFonts.dmSans(color: Colors.white38, fontSize: 11.5)),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                _emoteActualLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: GoogleFonts.dmSans(color: Colors.white70, fontSize: 11.5, fontWeight: FontWeight.w600),
+              ),
+            ),
+          ]),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              _emoteTile(emote: '', etiqueta: 'Inicial del nombre'),
+              for (final item in AvatarEmoteService.catalogo)
+                _emoteTile(emote: item.emoji, etiqueta: item.nombre),
+            ],
+          ),
+        ]),
+      ),
+    );
+  }
+
+  /// Un emote del catálogo. `emote == ''` es la opción "volver a la inicial".
+  Widget _emoteTile({required String emote, required String etiqueta}) {
+    final seleccionado = _emote == emote;
+    return Tooltip(
+      message: seleccionado ? '$etiqueta (actual)' : etiqueta,
+      child: GestureDetector(
+        onTap: () => _seleccionarEmote(emote),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          width: 48,
+          height: 48,
+          decoration: BoxDecoration(
+            color: seleccionado ? _C.primary.withOpacity(0.25) : Colors.white.withOpacity(0.06),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: seleccionado ? _C.accent : Colors.white.withOpacity(0.12),
+              width: seleccionado ? 2 : 1,
+            ),
+            boxShadow: seleccionado
+                ? [BoxShadow(color: _C.accent.withOpacity(0.25), blurRadius: 10, offset: const Offset(0, 4))]
+                : const [],
+          ),
+          child: Center(
+            child: emote.isEmpty
+                ? Text(
+                    _inicialNombre,
+                    style: GoogleFonts.dmSans(
+                      color: seleccionado ? Colors.white : Colors.white54,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  )
+                : Text(emote, style: const TextStyle(fontSize: 24, height: 1.1)),
+          ),
+        ),
+      ),
     );
   }
 

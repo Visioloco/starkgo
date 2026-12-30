@@ -78,3 +78,7 @@ _*.bak
 
 # dataconnect generated files
 .dataconnect
+
+# Build 40 quedó obsoleto (sin avatar/emote ni video del splash): no se sube al repo
+StarkGo-v2.6.5+40.aab
+StarkGo-v2.6.5+40.apk

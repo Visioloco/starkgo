@@ -78,6 +78,28 @@ function _rosRate(v) {
   return /^[0-9]+(\.[0-9]+)?[kKmMgG]?$/.test(s) ? s : null;
 }
 
+// Tiempo de ráfaga (burst-time) válido: segundos enteros (1..3600) o null.
+// RouterOS pide DOS tiempos (`subida/bajada`): se manda `N/N`. Una sola cifra
+// (`burst-time=8`) fue justo el error "expected value of download-burst-time"
+// que cortaba el /import completo. Mismo criterio que `tiempoValido` de la app.
+function _rosTiempo(v) {
+  const s = String(v == null ? '' : v).trim();
+  if (!/^[0-9]{1,4}$/.test(s)) return null;
+  const n = Number(s);
+  return n >= 1 && n <= 3600 ? String(n) : null;
+}
+
+// Velocidad RouterOS en bits por segundo, para comparar burst/umbral/límite.
+// Mismo criterio que `rateABps` de la app (k=1e3, M=1e6, G=1e9).
+function _rosBps(rate) {
+  const s = _rosRate(rate);
+  if (!s) return null;
+  const m = /^([0-9]+(\.[0-9]+)?)([kKmMgG]?)$/.exec(s);
+  if (!m) return null;
+  const mult = { '': 1, k: 1e3, m: 1e6, g: 1e9 }[m[3].toLowerCase()];
+  return Number(m[1]) * mult;
+}
+
 // ─────────────────────────────────────────────────────────────
 //  COLA PENDIENTE
 // ─────────────────────────────────────────────────────────────
@@ -290,16 +312,15 @@ function _limpiarEstado() {
 //
 //   target=10.10.15.96/32 max-limit=2M/5M
 //
-// ⛔ LA RÁFAGA (burst) SE QUITÓ A PROPÓSITO.
-// Mandábamos `burst-limit` / `burst-threshold` / `burst-time` y RouterOS
-// cortaba el /import COMPLETO ("expected value of download-burst-time", y
-// también cuando el umbral no era menor que el límite). Como el /import se
-// aborta en la primera línea con error, NO se aplicaba nada del lote: ni los
-// megas, ni la address-list `morosos`, ni los bindings.
+// ⛔ ESTA LÍNEA ES SÓLO LA VELOCIDAD (`max-limit`), SIN RÁFAGA.
+// Antes la ráfaga viajaba en el MISMO `set` y RouterOS cortaba el /import
+// COMPLETO ("expected value of download-burst-time", y también cuando el umbral
+// no era menor que el límite). Como el /import se aborta en la primera línea
+// con error, NO se aplicaba nada del lote: ni los megas, ni la address-list
+// `morosos`, ni los bindings.
 //
-// La velocidad del cliente se controla sólo con `max-limit=subida/bajada`.
-// Si algún día se quiere ráfaga, va en una línea APARTE y envuelta en
-// `:do { } on-error={ }` para que un error no tumbe el resto.
+// Por eso la ráfaga ahora va APARTE (ver `_colaBurst` + `construirComandos`),
+// en su propia línea y envuelta en `:do { } on-error={ }`.
 function _colaBaseQueue(c) {
   const rateVal = _rosRate;
   // ── ORDEN DE LA VELOCIDAD (compatibilidad app vieja / nueva) ──
@@ -315,6 +336,39 @@ function _colaBaseQueue(c) {
   const subida = rateVal(ordenNuevo ? c.subida : c.bajada) || '1M';
   const bajada = rateVal(ordenNuevo ? c.bajada : c.subida) || subida;
   return `target=${_rosIp(c.ip)}/32 max-limit=${subida}/${bajada}`;
+}
+
+// Ráfaga (burst) OPCIONAL de la Simple Queue: los atributos sueltos que
+// RouterOS acepta en un `/queue simple set`, o '' si no hay que aplicarla.
+//
+//   burst-limit=2M/6M burst-threshold=768k/1.5M burst-time=8/8
+//
+// Igual que `max-limit`, RouterOS escribe estos valores SUBIDA/BAJADA. Se
+// descarta (devuelve '') si falta un dato o si RouterOS la rechazaría:
+//   · burst-limit y burst-threshold: velocidades RouterOS válidas,
+//   · burst-time: segundos enteros → se manda DOS veces (`8/8`); una sola
+//     cifra hacía que el /import fallara con "expected value of
+//     download-burst-time",
+//   · burst-limit >= max-limit (si no, la ráfaga no aporta nada),
+//   · burst-threshold < burst-limit y > 0 (RouterOS rechaza si no).
+//
+// ⚠️ Esto NO se pega en el `set` del max-limit: va en una línea APARTE
+// envuelta en `:do { } on-error={ }` (ver `construirComandos`), así un router
+// que igual la rechace deja la cola con sus megas y sigue con el resto del lote.
+function _colaBurst(c) {
+  const ordenNuevo = String(c.ordenVelocidad || '') === 'subida-bajada';
+  const maxSub = _rosRate(ordenNuevo ? c.subida : c.bajada) || '1M';
+  const maxBaj = _rosRate(ordenNuevo ? c.bajada : c.subida) || maxSub;
+  const bSub = _rosRate(c.burstSubida);
+  const bBaj = _rosRate(c.burstBajada);
+  const uSub = _rosRate(c.umbralSubida);
+  const uBaj = _rosRate(c.umbralBajada);
+  const tiempo = _rosTiempo(c.tiempo);
+  if (!bSub || !bBaj || !uSub || !uBaj || !tiempo) return '';
+  if (_rosBps(bSub) < _rosBps(maxSub) || _rosBps(bBaj) < _rosBps(maxBaj)) return '';
+  if (_rosBps(uSub) <= 0 || _rosBps(uBaj) <= 0) return '';
+  if (_rosBps(uSub) >= _rosBps(bSub) || _rosBps(uBaj) >= _rosBps(bBaj)) return '';
+  return `burst-limit=${bSub}/${bBaj} burst-threshold=${uSub}/${uBaj} burst-time=${tiempo}/${tiempo}`;
 }
 
 // Envuelve un comando que depende de un subsistema OPCIONAL del router
@@ -444,7 +498,14 @@ function construirComandos(pendientes) {
       if (c.accion === 'limitarMegas') {
         if (!ip || !nombre) return '';
         const base = _colaBaseQueue(c);
-        return `:if ([:len [/queue simple find name="${nombre}"]] > 0) do={ /queue simple set [find name="${nombre}"] ${base} } else={ /queue simple add name="${nombre}" ${base} }`;
+        // ⚡ La velocidad (crítica, SIN envolver): es la que no puede fallar.
+        const cola = `:if ([:len [/queue simple find name="${nombre}"]] > 0) do={ /queue simple set [find name="${nombre}"] ${base} } else={ /queue simple add name="${nombre}" ${base} }`;
+        // 🚀 La ráfaga (opcional): línea APARTE y protegida. Si el router la
+        // rechaza, la cola ya quedó con su max-limit y el resto del lote sigue.
+        const rafaga = _colaBurst(c);
+        if (!rafaga) return cola;
+        const aplicarRafaga = `:if ([:len [/queue simple find name="${nombre}"]] > 0) do={ /queue simple set [find name="${nombre}"] ${rafaga} }`;
+        return `${cola}\r\n${_doOpcional(aplicarRafaga, `ráfaga ${nombre}`)}`;
       }
       if (c.accion === 'pppoeCrear') {
         const usuario = _ros(c.usuario, 64);
@@ -557,6 +618,8 @@ module.exports = {
   _rosIp,
   _rosMac,
   _rosRate,
+  _rosTiempo,
+  _rosBps,
   encolar,
   descartarPendiente,
   tomarLote,
@@ -565,6 +628,7 @@ module.exports = {
   diagnosticoCola,
   resumenColas,
   _colaBaseQueue,
+  _colaBurst,
   construirComandos,
   ACCIONES_ENCOLABLES,
   CAMPOS_ENCOLABLES,

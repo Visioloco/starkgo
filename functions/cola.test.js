@@ -103,11 +103,11 @@ test('MEGAS: una APK vieja (sin ordenVelocidad) mantiene su orden invertido', ()
   assert.match(rscDe(), /max-limit=5M\/10M/);
 });
 
-test('MEGAS: SIEMPRE sale sólo `max-limit=subida/bajada` (sin ráfaga)', () => {
-  // ⛔ La ráfaga (burst) se quitó: RouterOS cortaba TODO el /import con
-  //     "expected value of download-burst-time"
-  // y por eso no se aplicaba nada (ni los megas ni la lista `morosos`).
-  // Aunque la app mande los campos de ráfaga, el comando va SIN burst.
+test('MEGAS: la línea de velocidad SIEMPRE sale con sólo `max-limit=subida/bajada`', () => {
+  // La ráfaga NO va dentro de este `set`: RouterOS cortaba TODO el /import con
+  // "expected value of download-burst-time" y no se aplicaba nada (ni los megas
+  // ni la lista `morosos`). La ráfaga va en una línea APARTE y protegida
+  // (ver los tests de RÁFAGA).
   pedirLimitar('192.168.1.50', 'Juan', '2M', '5M', {
     burstSubida: '2M',
     burstBajada: '6M',
@@ -117,8 +117,11 @@ test('MEGAS: SIEMPRE sale sólo `max-limit=subida/bajada` (sin ráfaga)', () => 
   });
   const rsc = rscDe();
   assert.match(rsc, /target=192\.168\.1\.50\/32 max-limit=2M\/5M( |")/);
-  assert.doesNotMatch(rsc, /burst/);
-  assert.doesNotMatch(rsc, /tiempo/);
+  // La línea crítica (la PRIMERA) no lleva burst ni va envuelta en on-error.
+  const lineaVelocidad = rsc.split('\r\n')[0];
+  assert.match(lineaVelocidad, /max-limit=2M\/5M/);
+  assert.doesNotMatch(lineaVelocidad, /burst/);
+  assert.doesNotMatch(lineaVelocidad, /on-error/);
 
   // Y el helper puro tampoco agrega nada extra.
   assert.equal(
@@ -135,6 +138,122 @@ test('MEGAS: SIEMPRE sale sólo `max-limit=subida/bajada` (sin ráfaga)', () => 
     }),
     'target=10.10.15.96/32 max-limit=2M/5M'
   );
+});
+
+// ─────────────────────────────────────────────────────────────
+//  1b. RÁFAGA (burst) — OPCIONAL, en línea aparte y protegida
+// ─────────────────────────────────────────────────────────────
+test('RÁFAGA: con datos válidos va en una línea APARTE y protegida', () => {
+  pedirLimitar('192.168.1.50', 'Juan', '2M', '5M', {
+    burstSubida: '2M',
+    burstBajada: '6M',
+    umbralSubida: '768k',
+    umbralBajada: '1.5M',
+    tiempo: '8',
+  });
+  const rsc = rscDe();
+  const lineas = rsc.split('\r\n');
+
+  // 1) La velocidad (crítica) sale PRIMERO y sin envolver.
+  assert.match(lineas[0], /max-limit=2M\/5M/);
+  assert.doesNotMatch(lineas[0], /on-error/);
+
+  // 2) La ráfaga va en su propia línea, envuelta en :do { } on-error={ }.
+  assert.equal(lineas.length, 2, 'dos líneas: velocidad + ráfaga');
+  assert.match(lineas[1], /^:do \{ /);
+  assert.match(
+    lineas[1],
+    /\/queue simple set \[find name="Juan"\] burst-limit=2M\/6M burst-threshold=768k\/1\.5M burst-time=8\/8/
+  );
+  assert.match(lineas[1], /on-error=\{ :log warning "StarkGo: no se pudo aplicar ráfaga Juan" \}/);
+
+  // 3) `burst-time` va con DOS tiempos (subida/bajada): una sola cifra es la
+  //    que hacía fallar el /import ("expected value of download-burst-time").
+  assert.doesNotMatch(rsc, /burst-time=8(?!\/)/);
+});
+
+test('RÁFAGA: umbral >= burst-limit se descarta (RouterOS rechazaría el /import)', () => {
+  pedirLimitar('192.168.1.50', 'Juan', '2M', '5M', {
+    burstSubida: '6M',
+    burstBajada: '6M',
+    umbralSubida: '6M', // igual al burst-limit → RouterOS lo rechaza
+    umbralBajada: '1.5M',
+    tiempo: '8',
+  });
+  const rsc = rscDe();
+  assert.doesNotMatch(rsc, /burst/);
+  assert.match(rsc, /max-limit=2M\/5M/, 'la velocidad se aplica igual');
+});
+
+test('RÁFAGA: burst-limit menor que la velocidad se descarta', () => {
+  pedirLimitar('192.168.1.50', 'Juan', '5M', '10M', {
+    burstSubida: '2M', // < 5M
+    burstBajada: '20M',
+    umbralSubida: '1M',
+    umbralBajada: '5M',
+    tiempo: '8',
+  });
+  const rsc = rscDe();
+  assert.doesNotMatch(rsc, /burst/);
+  assert.match(rsc, /max-limit=5M\/10M/);
+});
+
+test('RÁFAGA: sin tiempo válido no se manda nada de ráfaga', () => {
+  for (const tiempo of ['', '0', '8s', 'abc', null]) {
+    cola._limpiarEstado();
+    pedirLimitar('192.168.1.50', 'Juan', '2M', '5M', {
+      burstSubida: '2M',
+      burstBajada: '6M',
+      umbralSubida: '768k',
+      umbralBajada: '1.5M',
+      tiempo,
+    });
+    const rsc = rscDe();
+    assert.doesNotMatch(rsc, /burst/, `tiempo="${tiempo}"`);
+    assert.match(rsc, /max-limit=2M\/5M/, `la velocidad se aplica igual (tiempo="${tiempo}")`);
+  }
+  assert.equal(cola._rosTiempo('8'), '8');
+  assert.equal(cola._rosTiempo('8s'), null);
+  assert.equal(cola._rosTiempo('0'), null);
+});
+
+test('RÁFAGA: si faltan campos o vienen en texto no se inventa nada', () => {
+  pedirLimitar('192.168.1.50', 'Juan', '2M', '5M', { burstSubida: '4M', tiempo: '8' });
+  let rsc = rscDe();
+  assert.doesNotMatch(rsc, /burst/);
+  assert.match(rsc, /max-limit=2M\/5M/);
+
+  cola._limpiarEstado();
+  pedirLimitar('192.168.1.50', 'Juan', '2M', '5M', {
+    burstSubida: '2 Megas',
+    burstBajada: '6M',
+    umbralSubida: '768k',
+    umbralBajada: '1.5M',
+    tiempo: '8',
+  });
+  rsc = rscDe();
+  assert.doesNotMatch(rsc, /burst/);
+  assert.match(rsc, /max-limit=2M\/5M/);
+});
+
+test('RÁFAGA: una APK vieja (sin ordenVelocidad) mantiene el orden invertido', () => {
+  // La app vieja no mandaba ráfaga, pero si llegara: el max-limit sigue con su
+  // orden invertido (bajada/subida) y la ráfaga se valida contra ESE límite.
+  cola.encolar(APIKEY, {
+    accion: 'limitarMegas',
+    ip: '192.168.1.50',
+    nombre: 'Juan',
+    subida: '10M',
+    bajada: '5M',
+    burstSubida: '20M',
+    burstBajada: '10M',
+    umbralSubida: '5M',
+    umbralBajada: '2.5M',
+    tiempo: '8',
+  });
+  const rsc = rscDe();
+  assert.match(rsc, /max-limit=5M\/10M/);
+  assert.match(rsc, /burst-limit=20M\/10M burst-threshold=5M\/2\.5M burst-time=8\/8/);
 });
 
 test('MEGAS: cambiar dos veces deja UN sólo comando con el último valor', () => {
@@ -362,6 +481,28 @@ test('ENCOLAR: copia sólo los campos permitidos (no comandos arbitrarios)', () 
   assert.equal(cmd.comando, undefined);
   assert.equal(cmd.extra, undefined);
   assert.equal(cmd.accion, 'hotspot-desbloquear');
+});
+
+test('ENCOLAR: los campos de ráfaga pasan la lista blanca (no se pierden)', () => {
+  // POST /encolar los tenía permitidos desde antes; ahora además se usan.
+  const { cmd } = cola.prepararComando({
+    accion: 'limitarMegas',
+    ip: '192.168.1.50',
+    nombre: 'Juan',
+    subida: '2M',
+    bajada: '5M',
+    ordenVelocidad: 'subida-bajada',
+    burstSubida: '2M',
+    burstBajada: '6M',
+    umbralSubida: '768k',
+    umbralBajada: '1.5M',
+    tiempo: '8',
+  });
+  assert.equal(cmd.burstSubida, '2M');
+  assert.equal(cmd.burstBajada, '6M');
+  assert.equal(cmd.umbralSubida, '768k');
+  assert.equal(cmd.umbralBajada, '1.5M');
+  assert.equal(cmd.tiempo, '8');
 });
 
 test('LOTE: hotspot/PPPoE no tumban el resto del /import (un error NO borra todo)', () => {

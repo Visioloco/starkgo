@@ -103,4 +103,93 @@ void main() {
       expect(alCrear, alEditar);
     });
   });
+
+  group('ráfaga (burst)', () {
+    const perfilValido = {
+      'burstSubida': '4M',
+      'burstBajada': '10M',
+      'umbralSubida': '2M',
+      'umbralBajada': '5M',
+      'tiempo': '8',
+    };
+
+    test('tiempoValido: sólo enteros 1..3600', () {
+      expect(tiempoValido('8'), '8');
+      expect(tiempoValido(' 30 '), '30');
+      expect(tiempoValido('3600'), '3600');
+      for (final t in ['', '0', '0s', '8s', 'abc', '1.5', '-8', '3601', '99999', null]) {
+        expect(tiempoValido(t), isNull, reason: '$t');
+      }
+    });
+
+    test('rateABps compara unidades (k = 1e3, M = 1e6)', () {
+      expect(rateABps('1M'), 1000000);
+      expect(rateABps('768k'), 768000);
+      expect(rateABps('1.5M'), 1500000);
+      expect(rateABps('768k')! < rateABps('1M')!, isTrue);
+      expect(rateABps('10 Megas'), isNull);
+      expect(rateABps(null), isNull);
+    });
+
+    test('multiplicarRate duplica conservando la unidad', () {
+      expect(multiplicarRate('5M', 2), '10M');
+      expect(multiplicarRate('768k', 2), '1536k');
+      expect(multiplicarRate('2M'), '4M');
+      expect(multiplicarRate('10 Megas', 2), isNull);
+    });
+
+    test('claveVelocidad normaliza espacios y mayúsculas', () {
+      expect(claveVelocidad(' 5m / 10M '), '5M/10M');
+      expect(claveVelocidad('5M/10M'), claveVelocidad('5m/10m'));
+      expect(claveVelocidad(null), '');
+    });
+
+    test('parseRafaga acepta la ráfaga de la versión anterior', () {
+      final r = parseRafaga(perfilValido, subida: '2M', bajada: '5M');
+      expect(r, isNotNull);
+      // Igual que en el build anterior: subida/bajada, y burst-time = N/N.
+      expect(r.toString(),
+          'burst-limit=4M/10M burst-threshold=2M/5M burst-time=8/8');
+      expect(r!.toMap(), perfilValido);
+    });
+
+    test('parseRafaga descarta lo que RouterOS rechazaría', () {
+      // umbral >= burst-limit
+      expect(
+        parseRafaga({...perfilValido, 'umbralBajada': '10M'}, subida: '2M', bajada: '5M'),
+        isNull,
+      );
+      // burst-limit < max-limit del cliente
+      expect(parseRafaga(perfilValido, subida: '8M', bajada: '5M'), isNull);
+      // tiempo con unidad ("8s") o vacío
+      expect(
+        parseRafaga({...perfilValido, 'tiempo': '8s'}, subida: '2M', bajada: '5M'),
+        isNull,
+      );
+      // valores en texto / faltantes
+      expect(
+        parseRafaga({...perfilValido, 'burstSubida': '4 Megas'}, subida: '2M', bajada: '5M'),
+        isNull,
+      );
+      expect(parseRafaga({'burstSubida': '4M'}, subida: '2M', bajada: '5M'), isNull);
+      expect(parseRafaga(null, subida: '2M', bajada: '5M'), isNull);
+      expect(parseRafaga({}, subida: '2M', bajada: '5M'), isNull);
+      // velocidad del cliente inválida
+      expect(parseRafaga(perfilValido, subida: '10 Megas', bajada: '5M'), isNull);
+    });
+
+    test('rafagaPorDefecto siempre genera una ráfaga válida', () {
+      final r = rafagaPorDefecto('2M/5M');
+      expect(r, isNotNull);
+      expect(r!.burstSubida, '4M');
+      expect(r.burstBajada, '10M');
+      expect(r.umbralSubida, '2M');
+      expect(r.umbralBajada, '5M');
+      expect(r.tiempo, '8');
+      // Y pasa la validación de parseRafaga sin tocar nada.
+      expect(parseRafaga(r.toMap(), subida: '2M', bajada: '5M'), r);
+
+      expect(rafagaPorDefecto('10 Megas'), isNull);
+    });
+  });
 }

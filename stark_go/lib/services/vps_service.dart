@@ -255,11 +255,11 @@ class VpsService {
     // `ordenVelocidad` le dice al VPS que estos valores ya vienen en el orden
     // real: así una APK vieja (que los mandaba invertidos) sigue funcionando
     // bien mientras se actualiza, y la nueva no se da vuelta.
-    // ⛔ Si la velocidad elegida tenía "ráfaga" (burst) guardada en
-    // Velocidades MikroTik, se IGNORA a propósito: RouterOS cortaba TODO el
-    // /import ("expected value of download-burst-time") y no se aplicaba nada
-    // (ni los megas, ni la lista morosos). La cola se maneja sólo con
-    // max-limit=subida/bajada.
+    // ⚡ Ráfaga OPCIONAL: si la velocidad elegida tiene una ráfaga válida
+    // guardada en Velocidades MikroTik (`velocidades/{uid}.perfiles`), se suma
+    // al mismo comando. Si no hay (o no sirve), la cola sale sólo con
+    // max-limit=subida/bajada. El VPS la aplica en una línea aparte y protegida
+    // (functions/cola.js → _colaBurst), así que nunca tumba la cola.
     final body = <String, dynamic>{
       'apikey': apiKey,
       'accion': 'limitarMegas',
@@ -269,6 +269,8 @@ class VpsService {
       'bajada': vel.bajada,
       'ordenVelocidad': 'subida-bajada',
     };
+    final rafaga = await obtenerRafaga('${vel.subida}/${vel.bajada}');
+    if (rafaga != null) body.addAll(rafaga);
     final bool colaOk = await _post('/limitar', body);
     if (!colaOk) {
       debugPrint('[VpsService] ⚠️ El VPS no aceptó la Simple Queue de $ipLimpia '
@@ -362,14 +364,64 @@ class VpsService {
   }
 
   // ══════════════════════════════════════════════════════════
-  //  RÁFAGA (burst) — QUITADA
-  //  Antes acá se leía `velocidades/{uid}.perfiles[velocidad]` y se mandaba
-  //  burst-limit / burst-threshold / burst-time al MikroTik. ESO ROMPÍA TODO:
-  //  RouterOS cortaba el /import completo con "expected value of
-  //  download-burst-time" y no se aplicaba nada (ni los megas, ni la lista
-  //  morosos, ni los bindings).
-  //  Ahora la Simple Queue se maneja sólo con `max-limit=subida/bajada`.
+  //  RÁFAGA (burst) — OPCIONAL, por velocidad
+  //
+  //  Se lee de `velocidades/{uid}.perfiles[velocidad]` (mismo formato que
+  //  usaba la versión anterior de la app: burstSubida, burstBajada,
+  //  umbralSubida, umbralBajada, tiempo) y se manda junto con la velocidad
+  //  a POST /limitar.
+  //
+  //  🛡️ POR QUÉ AHORA NO ROMPE NADA: antes los tres atributos iban en el
+  //  MISMO `/queue simple set` y con `burst-time=8` (un solo valor). RouterOS
+  //  cortaba el /import COMPLETO ("expected value of download-burst-time") y
+  //  no se aplicaba nada del lote. Ahora:
+  //    · acá sólo se manda la ráfaga si es VÁLIDA para esa velocidad
+  //      (`parseRafaga`: burst-limit ≥ max-limit y 0 < umbral < burst-limit);
+  //    · el VPS la vuelve a validar y la manda en una línea APARTE envuelta en
+  //      `:do { } on-error={ }` (ver functions/cola.js → _colaBurst), así que
+  //      si el router la rechaza la cola igual queda con su max-limit.
+  //
+  //  Si la velocidad no tiene ráfaga guardada (o no sirve), devuelve null y
+  //  la cola se crea sólo con `max-limit=subida/bajada`.
   // ══════════════════════════════════════════════════════════
+  static Future<Map<String, String>?> obtenerRafaga(String velocidad) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final vel = parseVelocidad(velocidad);
+    if (uid == null || vel == null) return null;
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection('velocidades')
+          .doc(uid)
+          .get();
+      final perfiles = doc.data()?['perfiles'];
+      if (perfiles is! Map) return null;
+
+      // La clave del perfil es la velocidad tal como se guardó ("5M/10M");
+      // se compara normalizada para tolerar mayúsculas/espacios.
+      final buscada = claveVelocidad('${vel.subida}/${vel.bajada}');
+      Map<String, dynamic>? perfil;
+      for (final e in perfiles.entries) {
+        if (e.value is! Map) continue;
+        if (claveVelocidad(e.key.toString()) == buscada) {
+          perfil = Map<String, dynamic>.from(e.value as Map);
+          break;
+        }
+      }
+      if (perfil == null) return null;
+
+      final rafaga = parseRafaga(perfil, subida: vel.subida, bajada: vel.bajada);
+      if (rafaga == null) {
+        debugPrint('[VpsService] Ráfaga guardada de "$velocidad" inválida para '
+            'esa velocidad: se aplica sólo el max-limit.');
+        return null;
+      }
+      debugPrint('[VpsService] Ráfaga de "$velocidad": $rafaga');
+      return rafaga.toMap();
+    } catch (e) {
+      debugPrint('[VpsService] No se pudo leer la ráfaga de "$velocidad": $e');
+      return null;
+    }
+  }
 
   // ══════════════════════════════════════════════════════════
   //  PPPOE CREAR
@@ -452,6 +504,17 @@ class VpsService {
     // que el VPS no aplique la compatibilidad de la app vieja.
     if (cmd['accion'] == 'limitarMegas' && cmd['ordenVelocidad'] == null) {
       cmd['ordenVelocidad'] = 'subida-bajada';
+    }
+    // ⚡ Ráfaga OPCIONAL: si es un cambio de velocidad y quien llama no mandó ya
+    // la ráfaga, se busca la de esa velocidad en Velocidades MikroTik. Si no
+    // hay (o no es válida) el comando sale igual, sólo con su max-limit.
+    if (cmd['accion'] == 'limitarMegas' && cmd['burstSubida'] == null) {
+      final rafaga = await obtenerRafaga('${cmd['subida'] ?? ''}/${cmd['bajada'] ?? ''}');
+      if (rafaga != null) {
+        for (final e in rafaga.entries) {
+          cmd[e.key] = e.value;
+        }
+      }
     }
     return _post('/encolar', {'apikey': apiKey, ...cmd});
   }

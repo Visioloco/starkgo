@@ -3,6 +3,10 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 
+// Validación de velocidades/ráfagas (puro y testeado en
+// `test/velocidad_utils_test.dart` y espejo de `functions/cola.js`).
+import 'package:stark_go/services/velocidad_utils.dart';
+
 // ─────────────────────────────────────────────
 //  PALETA
 // ─────────────────────────────────────────────
@@ -23,7 +27,17 @@ class _C {
 //  ESTRUCTURA FIRESTORE
 //  colección: "velocidades"
 //  documento: velocidades/{uid}
-//  campos:    { uid, lista: ["2M/10M","512k/2M",...], actualizadoEn }
+//  campos:    { uid,
+//               lista: ["2M/10M","512k/2M",...],
+//               perfiles: { "<velocidad>": { burstSubida, burstBajada,
+//                                            umbralSubida, umbralBajada,
+//                                            tiempo } },   ← OPCIONAL (ráfaga)
+//               actualizadoEn }
+//
+//  `perfiles` es EXACTAMENTE el formato que usaba la versión anterior de la
+//  app, así que las ráfagas ya guardadas se siguen leyendo. La ráfaga es
+//  OPCIONAL y se activa velocidad por velocidad: si una velocidad no tiene
+//  perfil, su cola se crea sólo con `max-limit=subida/bajada`.
 // ─────────────────────────────────────────────
 class ConfigVelocidadesWidget extends StatefulWidget {
   const ConfigVelocidadesWidget({super.key});
@@ -42,12 +56,21 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
   String get _uid => FirebaseAuth.instance.currentUser?.uid ?? '';
 
   List<String> _velocidades = [];
+
+  // ⚡ Ráfaga (burst) OPCIONAL por velocidad: `perfiles["2M/10M"] = {...}`.
+  // Mismo formato que la versión anterior de la app.
+  final Map<String, Map<String, String>> _perfiles = {};
+
   bool _cargando = true;
   bool _guardando = false;
 
   final _ctrlSubida = TextEditingController();
   final _ctrlBajada = TextEditingController();
   final _formKey = GlobalKey<FormState>();
+
+  // Switch + campos de ráfaga del formulario "Agregar velocidad".
+  bool _burstActivo = false;
+  final _burst = _BurstCampos();
 
   @override
   void initState() {
@@ -59,6 +82,7 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
   void dispose() {
     _ctrlSubida.dispose();
     _ctrlBajada.dispose();
+    _burst.dispose();
     super.dispose();
   }
 
@@ -75,8 +99,25 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
       if (doc.exists && mounted) {
         final data = doc.data() as Map<String, dynamic>;
         final raw = data['lista'];
+        // ⚡ Ráfagas guardadas (formato de la versión anterior). Si no hay
+        // `perfiles`, queda vacío y todo funciona como antes: sólo max-limit.
+        final rawPerfiles = data['perfiles'];
+        final perfiles = <String, Map<String, String>>{};
+        if (rawPerfiles is Map) {
+          rawPerfiles.forEach((k, v) {
+            if (v is! Map) return;
+            final m = <String, String>{};
+            v.forEach((kk, vv) {
+              if (vv != null) m[kk.toString()] = vv.toString();
+            });
+            if (m.isNotEmpty) perfiles[k.toString()] = m;
+          });
+        }
         setState(() {
           _velocidades = raw is List ? List<String>.from(raw.map((e) => e.toString())) : [];
+          _perfiles
+            ..clear()
+            ..addAll(perfiles);
         });
       }
     } catch (e) {
@@ -94,6 +135,12 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
       await FirebaseFirestore.instance.collection(_kCol).doc(_uid).set({
         'uid': _uid,
         'lista': _velocidades,
+        // ⚡ Ráfagas por velocidad (opcional). Sólo se guardan las velocidades
+        // que siguen en la lista y tienen perfil.
+        'perfiles': {
+          for (final v in _velocidades)
+            if (_perfiles[v] != null) v: Map<String, String>.from(_perfiles[v]!),
+        },
         'actualizadoEn': FieldValue.serverTimestamp(),
       });
       if (mounted) _snack('Velocidades guardadas', _C.success);
@@ -114,17 +161,38 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
       _snack('Esa velocidad ya existe', _C.warning);
       return;
     }
+
+    // ⚡ Ráfaga OPCIONAL: se valida contra ESTA velocidad antes de agregarla
+    // (mismos límites que RouterOS: burst ≥ velocidad y umbral < burst). Si no
+    // cuadra, no se agrega nada: el operador corrige y vuelve a intentar.
+    Map<String, String>? perfil;
+    if (_burstActivo) {
+      final raf = parseRafaga(_burst.toMap(), subida: subida, bajada: bajada);
+      if (raf == null) {
+        _snack('Ráfaga inválida: burst-limit ≥ $nueva y umbral < burst-limit '
+            '(${_burst.toMap()['burstSubida']}/${_burst.toMap()['burstBajada']})', _C.warning);
+        return;
+      }
+      perfil = raf.toMap();
+    }
+
     setState(() {
       _velocidades.add(nueva);
+      _perfiles.remove(nueva);
+      if (perfil != null) _perfiles[nueva] = perfil;
       _ctrlSubida.clear();
       _ctrlBajada.clear();
+      // La ráfaga queda apagada y limpia para la próxima velocidad.
+      _burstActivo = false;
+      _burst.limpiar();
     });
     FocusScope.of(context).unfocus();
   }
 
   void _eliminar(int i) {
     setState(() {
-      _velocidades.removeAt(i);
+      final v = _velocidades.removeAt(i);
+      _perfiles.remove(v);
     });
   }
 
@@ -265,6 +333,26 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
                           )),
                         ]),
                         const SizedBox(height: 14),
+                        // ── ⚡ Ráfaga (burst) OPCIONAL ───────────────
+                        _buildBurstToggle(
+                          activo: _burstActivo,
+                          titulo: 'Ráfaga (burst) de esta velocidad',
+                          subtitulo: _burstActivo
+                              ? 'Se aplica a los clientes que usen esta velocidad'
+                              : 'Opcional · apagada la cola usa sólo max-limit',
+                          onChanged: (v) => setState(() {
+                            _burstActivo = v;
+                            if (v) {
+                              _burst.sugerirSiVacio(
+                                  '${_ctrlSubida.text.trim().toUpperCase()}/${_ctrlBajada.text.trim().toUpperCase()}');
+                            }
+                          }),
+                        ),
+                        if (_burstActivo) ...[
+                          const SizedBox(height: 12),
+                          _buildBurstFields(_burst),
+                        ],
+                        const SizedBox(height: 14),
                         SizedBox(
                           width: double.infinity,
                           height: 48,
@@ -383,6 +471,7 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
     required String hint,
     required IconData icon,
     required Color color,
+    String? Function(String?)? validator,
   }) {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Padding(
@@ -394,13 +483,14 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
         controller: controller,
         textCapitalization: TextCapitalization.characters,
         style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 15, fontWeight: FontWeight.w700),
-        validator: (v) {
-          if (v == null || v.trim().isEmpty) return 'Requerido';
-          if (!RegExp(r'^\d+[kKmM]$').hasMatch(v.trim())) {
-            return 'Ej: 2M ó 512k';
-          }
-          return null;
-        },
+        validator: validator ??
+            (v) {
+              if (v == null || v.trim().isEmpty) return 'Requerido';
+              if (!RegExp(r'^\d+[kKmM]$').hasMatch(v.trim())) {
+                return 'Ej: 2M ó 512k';
+              }
+              return null;
+            },
         decoration: InputDecoration(
           hintText: hint,
           hintStyle: GoogleFonts.spaceGrotesk(color: _C.textSec.withOpacity(0.5), fontSize: 13),
@@ -422,6 +512,133 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
               OutlineInputBorder(borderSide: BorderSide(color: _C.danger, width: 1.8), borderRadius: BorderRadius.circular(12)),
           errorStyle: GoogleFonts.spaceGrotesk(color: _C.danger, fontSize: 10),
         ),
+      ),
+    ]);
+  }
+
+  // ──────────────────────────────────────────
+  //  ⚡ RÁFAGA (burst) — widgets y validadores
+  // ──────────────────────────────────────────
+
+  /// Validador de los 4 valores de ráfaga: velocidad de RouterOS (permite
+  /// decimales y G, igual que `rateValido`).
+  String? _validarRateBurst(String? v) {
+    if (v == null || v.trim().isEmpty) return 'Requerido';
+    if (rateValido(v) == null) return 'Ej: 2M';
+    return null;
+  }
+
+  /// Validador de `tiempo`: segundos enteros (1..3600), SIN unidad.
+  String? _validarTiempoBurst(String? v) {
+    if (v == null || v.trim().isEmpty) return 'Requerido';
+    if (tiempoValido(v) == null) return '1-3600';
+    return null;
+  }
+
+  /// Fila con el switch de ráfaga (se usa igual en Agregar y en Editar).
+  Widget _buildBurstToggle({
+    required bool activo,
+    required String titulo,
+    required String subtitulo,
+    required ValueChanged<bool> onChanged,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      decoration: BoxDecoration(
+        color: activo ? _C.warning.withOpacity(0.07) : _C.surfaceDim,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: activo ? _C.warning.withOpacity(0.35) : _C.cardBorder, width: 1.2),
+      ),
+      child: Row(children: [
+        Icon(Icons.bolt_rounded, size: 18, color: activo ? _C.warning : _C.textSec),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(titulo, style: GoogleFonts.spaceGrotesk(color: _C.textPri, fontSize: 12, fontWeight: FontWeight.w700)),
+            Text(subtitulo, style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 10.5, height: 1.3)),
+          ]),
+        ),
+        const SizedBox(width: 6),
+        Switch(
+          value: activo,
+          activeThumbColor: _C.warning,
+          onChanged: onChanged,
+        ),
+      ]),
+    );
+  }
+
+  /// Los 5 campos de la ráfaga (burst-limit ↑↓, burst-threshold ↑↓ y tiempo).
+  Widget _buildBurstFields(_BurstCampos b) {
+    Widget sep() => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Text('·', style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 18, fontWeight: FontWeight.w700)),
+        );
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        Expanded(
+          child: _velocityField(
+            controller: b.cSub,
+            label: 'BURST-LIMIT SUBIDA',
+            hint: 'Ej: 4M',
+            icon: Icons.bolt_rounded,
+            color: _C.warning,
+            validator: _validarRateBurst,
+          ),
+        ),
+        sep(),
+        Expanded(
+          child: _velocityField(
+            controller: b.cBaj,
+            label: 'BURST-LIMIT BAJADA',
+            hint: 'Ej: 10M',
+            icon: Icons.bolt_rounded,
+            color: _C.warning,
+            validator: _validarRateBurst,
+          ),
+        ),
+      ]),
+      const SizedBox(height: 10),
+      Row(children: [
+        Expanded(
+          child: _velocityField(
+            controller: b.uSub,
+            label: 'UMBRAL SUBIDA',
+            hint: 'Ej: 2M',
+            icon: Icons.speed_rounded,
+            color: _C.primary,
+            validator: _validarRateBurst,
+          ),
+        ),
+        sep(),
+        Expanded(
+          child: _velocityField(
+            controller: b.uBaj,
+            label: 'UMBRAL BAJADA',
+            hint: 'Ej: 5M',
+            icon: Icons.speed_rounded,
+            color: _C.accent,
+            validator: _validarRateBurst,
+          ),
+        ),
+      ]),
+      const SizedBox(height: 10),
+      SizedBox(
+        width: 150,
+        child: _velocityField(
+          controller: b.tiempo,
+          label: 'TIEMPO (SEG)',
+          hint: 'Ej: 8',
+          icon: Icons.timer_outlined,
+          color: _C.textSec,
+          validator: _validarTiempoBurst,
+        ),
+      ),
+      const SizedBox(height: 8),
+      Text(
+        'burst-limit ≥ velocidad y umbral < burst-limit. '
+        'Si el router no acepta la ráfaga, la cola igual queda con su velocidad.',
+        style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 10.5, height: 1.35),
       ),
     ]);
   }
@@ -463,6 +680,8 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
               const SizedBox(width: 3),
               Text('$bajada bajada', style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 11)),
             ]),
+            const SizedBox(height: 4),
+            _buildTileRafaga(subida, bajada, velocidad),
           ]),
         ),
         GestureDetector(
@@ -492,15 +711,66 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
     );
   }
 
+  /// Resumen de la ráfaga de una velocidad en su tarjeta (sólo informativo).
+  Widget _buildTileRafaga(String subida, String bajada, String velocidad) {
+    final perfil = _perfiles[velocidad];
+    final raf = parseRafaga(perfil, subida: subida, bajada: bajada);
+    if (raf != null) {
+      return Row(children: [
+        const Icon(Icons.bolt_rounded, size: 11, color: _C.warning),
+        const SizedBox(width: 3),
+        Expanded(
+          child: Text(
+            'Ráfaga ↑${raf.burstSubida} ↓${raf.burstBajada} · '
+            'Umbral ↑${raf.umbralSubida} ↓${raf.umbralBajada} · ${raf.tiempo}s',
+            style: GoogleFonts.spaceGrotesk(color: _C.warning, fontSize: 10.5, fontWeight: FontWeight.w600),
+          ),
+        ),
+      ]);
+    }
+    if (perfil != null && perfil.isNotEmpty) {
+      // Hay ráfaga guardada pero no sirve para esta velocidad (ej: se editó la
+      // velocidad y el burst quedó menor que el max-limit): el VPS la ignora.
+      return Row(children: [
+        const Icon(Icons.error_outline_rounded, size: 11, color: _C.danger),
+        const SizedBox(width: 3),
+        Expanded(
+          child: Text(
+            'Ráfaga guardada no sirve para esta velocidad · se aplica sólo la velocidad',
+            style: GoogleFonts.spaceGrotesk(color: _C.danger, fontSize: 10.5),
+          ),
+        ),
+      ]);
+    }
+    return Row(children: [
+      const Icon(Icons.bolt_rounded, size: 11, color: _C.textSec),
+      const SizedBox(width: 3),
+      Expanded(
+        child: Text(
+          'Sin ráfaga · la cola se crea sólo con la velocidad',
+          style: GoogleFonts.spaceGrotesk(color: _C.textSec, fontSize: 10.5),
+        ),
+      ),
+    ]);
+  }
+
   Future<void> _abrirEditarVelocidad(int index) async {
     final actual = _velocidades[index];
     final p = actual.split('/');
     final cSub = TextEditingController(text: p.isNotEmpty ? p[0].trim() : '');
     final cBaj = TextEditingController(text: p.length > 1 ? p[1].trim() : '');
     final fk = GlobalKey<FormState>();
+    // ⚡ Ráfaga OPCIONAL guardada para ESTA velocidad (si tenía).
+    final perfil = _perfiles[actual];
+    // Sin perfil, los campos arrancan VACÍOS: al encender el switch se
+    // sugieren con la velocidad que esté escrita en ese momento (aunque se
+    // haya editado la velocidad en este mismo diálogo).
+    final burst = _BurstCampos(velocidad: perfil == null ? '' : actual, perfil: perfil);
+    bool burstOn = perfil != null && perfil.isNotEmpty;
     void disposeC() {
       cSub.dispose();
       cBaj.dispose();
+      burst.dispose();
     }
 
     final ok = await showDialog<bool>(
@@ -522,6 +792,26 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
                       child: _velocityField(
                           controller: cBaj, label: 'BAJADA', hint: '6M', icon: Icons.arrow_downward_rounded, color: _C.accent)),
                 ]),
+                const SizedBox(height: 14),
+                // ── ⚡ Ráfaga (burst) OPCIONAL ───────────────
+                _buildBurstToggle(
+                  activo: burstOn,
+                  titulo: 'Ráfaga (burst) de esta velocidad',
+                  subtitulo: burstOn
+                      ? 'Se aplica a los clientes que usen esta velocidad'
+                      : 'Opcional · apagada la cola usa sólo max-limit',
+                  onChanged: (v) => setSt(() {
+                    burstOn = v;
+                    if (v) {
+                      burst.sugerirSiVacio(
+                          '${cSub.text.trim().toUpperCase()}/${cBaj.text.trim().toUpperCase()}');
+                    }
+                  }),
+                ),
+                if (burstOn) ...[
+                  const SizedBox(height: 10),
+                  _buildBurstFields(burst),
+                ],
               ]),
             ),
           ),
@@ -557,8 +847,26 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
       return;
     }
 
+    // ⚡ Ráfaga OPCIONAL: se valida contra la velocidad NUEVA (mismos límites
+    // que RouterOS). Si no cuadra, no se guarda nada y el operador corrige.
+    Map<String, String>? perfilNuevo;
+    if (burstOn) {
+      final raf = parseRafaga(burst.toMap(), subida: nS, bajada: nB);
+      if (raf == null) {
+        _snack('Ráfaga inválida: burst-limit ≥ $nueva y umbral < burst-limit', _C.warning);
+        disposeC();
+        return;
+      }
+      perfilNuevo = raf.toMap();
+    }
+
     setState(() {
       _velocidades[index] = nueva;
+      // El perfil de ráfaga sigue a la velocidad: si cambió de nombre, se
+      // mueve; si se apagó la ráfaga, se borra.
+      _perfiles.remove(actual);
+      _perfiles.remove(nueva);
+      if (perfilNuevo != null) _perfiles[nueva] = perfilNuevo;
     });
     disposeC();
     _snack('Velocidad actualizada', _C.success);
@@ -631,5 +939,73 @@ class _ConfigVelocidadesWidgetState extends State<ConfigVelocidadesWidget> {
         ),
       ]),
     );
+  }
+}
+
+// ─────────────────────────────────────────────
+//  CAMPOS DE RÁFAGA (burst)
+//  5 TextEditingController con el MISMO formato que se guarda en
+//  `velocidades/{uid}.perfiles[velocidad]`:
+//    { burstSubida, burstBajada, umbralSubida, umbralBajada, tiempo }
+// ─────────────────────────────────────────────
+class _BurstCampos {
+  /// Si [perfil] trae valores, se usan; lo que falte se rellena con la
+  /// ráfaga sugerida para [velocidad] (burst = 2× y umbral = velocidad).
+  _BurstCampos({String velocidad = '', Map<String, dynamic>? perfil}) {
+    final def = rafagaPorDefecto(velocidad);
+    String val(String k, String? fallback) {
+      final v = (perfil?[k] ?? '').toString().trim();
+      return v.isNotEmpty ? v : (fallback ?? '');
+    }
+
+    cSub.text = val('burstSubida', def?.burstSubida);
+    cBaj.text = val('burstBajada', def?.burstBajada);
+    uSub.text = val('umbralSubida', def?.umbralSubida);
+    uBaj.text = val('umbralBajada', def?.umbralBajada);
+    tiempo.text = val('tiempo', def?.tiempo ?? '8');
+  }
+
+  final cSub = TextEditingController();
+  final cBaj = TextEditingController();
+  final uSub = TextEditingController();
+  final uBaj = TextEditingController();
+  final tiempo = TextEditingController();
+
+  /// Mapa con los mismos nombres de campo que espera `functions/cola.js`.
+  Map<String, String> toMap() => {
+        'burstSubida': cSub.text.trim().toUpperCase(),
+        'burstBajada': cBaj.text.trim().toUpperCase(),
+        'umbralSubida': uSub.text.trim().toUpperCase(),
+        'umbralBajada': uBaj.text.trim().toUpperCase(),
+        'tiempo': tiempo.text.trim(),
+      };
+
+  /// Rellena los campos VACÍOS con la ráfaga sugerida para [velocidad]
+  /// (se llama al encender el switch, si el operador ya escribió la velocidad).
+  void sugerirSiVacio(String velocidad) {
+    final def = rafagaPorDefecto(velocidad);
+    if (def == null) return;
+    if (cSub.text.trim().isEmpty) cSub.text = def.burstSubida;
+    if (cBaj.text.trim().isEmpty) cBaj.text = def.burstBajada;
+    if (uSub.text.trim().isEmpty) uSub.text = def.umbralSubida;
+    if (uBaj.text.trim().isEmpty) uBaj.text = def.umbralBajada;
+    if (tiempo.text.trim().isEmpty) tiempo.text = def.tiempo;
+  }
+
+  /// Deja los 5 campos en blanco (para la siguiente velocidad del formulario).
+  void limpiar() {
+    cSub.clear();
+    cBaj.clear();
+    uSub.clear();
+    uBaj.clear();
+    tiempo.clear();
+  }
+
+  void dispose() {
+    cSub.dispose();
+    cBaj.dispose();
+    uSub.dispose();
+    uBaj.dispose();
+    tiempo.dispose();
   }
 }
