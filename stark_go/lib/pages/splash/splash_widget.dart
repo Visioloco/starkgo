@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:video_player/video_player.dart';
 
+import '/auth/firebase_auth/firebase_user_provider.dart';
 import '/flutter_flow/nav/nav.dart';
 import '/index.dart';
 import '/pages/renovar_membresia/renovar_membresia_widget.dart';
@@ -136,9 +137,9 @@ class _SplashWidgetState extends State<SplashWidget> {
 
     try {
       _paso(0.14, 'Restaurando sesión…');
-      final user = await FirebaseAuth.instance.authStateChanges().first;
+      final user = await _restaurarSesion();
 
-      if (AppStateNotifier.instance.loggedIn && user != null) {
+      if (user != null) {
         _paso(0.34, 'Actualizando credenciales…');
         try {
           await user.getIdToken(true);
@@ -176,6 +177,49 @@ class _SplashWidgetState extends State<SplashWidget> {
     _paso(1, 'Listo');
     await _esperarMinimo(inicio);
     await _entrarA(destino);
+  }
+
+  /// Devuelve la sesión guardada en el teléfono, **ya reflejada en la app**.
+  ///
+  /// Ojo con el orden: `main.dart` es quien llena `AppStateNotifier` (y la
+  /// variable global `currentUser`) escuchando `starkGoFirebaseUserStream()`,
+  /// que pasa por un `debounce` de rxdart. Nuestro `authStateChanges().first`
+  /// se resuelve unas microtareas **antes** que ese stream, así que si se decide
+  /// el destino en ese instante `AppStateNotifier.instance.loggedIn` todavía es
+  /// `false` y la app mandaba al login aunque la sesión siguiera guardada (bug
+  /// de 2.6.5+41: "no guarda la sesión").
+  ///
+  /// Por eso, con sesión, se espera a que el notifier la refleje y, si el stream
+  /// de `main.dart` no llegó (arranque raro), se sincroniza aquí mismo para que
+  /// el router y el resto de la app vean al operador.
+  Future<User?> _restaurarSesion() async {
+    final auth = FirebaseAuth.instance;
+
+    User? user;
+    try {
+      // Primera respuesta de Firebase Auth: la sesión persistida en el equipo.
+      user = await auth.authStateChanges().first.timeout(const Duration(seconds: 6));
+    } catch (_) {
+      // Sin respuesta del stream: se usa lo que reporte el SDK.
+      user = auth.currentUser;
+    }
+    // Algunos arranques emiten `null` antes de terminar de restaurar: si el SDK
+    // ya tiene al operador, se toma ese (la sesión está guardada en el equipo).
+    user ??= auth.currentUser;
+    if (user == null) return null;
+
+    final notifier = AppStateNotifier.instance;
+    var intentos = 0;
+    while (mounted && notifier.user?.uid != user.uid && intentos < 40) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      intentos++;
+    }
+    if (notifier.user?.uid != user.uid) {
+      // El stream de main.dart no alcanzó a llegar: se sincroniza a mano.
+      currentUser = StarkGoFirebaseUser(user);
+      notifier.update(currentUser!);
+    }
+    return user;
   }
 
   /// Le da un margen corto al video para que alcance a inicializar y deja que

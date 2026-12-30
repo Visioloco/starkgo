@@ -1,27 +1,31 @@
-# Play Console — versión 2.6.5 (versionCode 41)
+# Play Console — versión 2.6.5 (versionCode 42)
 
-> ✅ **Build 41 hecho.** Es el build que hay que subir: incluye el **avatar con
-> emotes en Mi Perfil** (se ve en el drawer), el **splash con video**
-> (`assets/videos/splash.mp4`, 720x1280, ~4,7 s) y las ráfagas (burst). El build
-> 40 quedó viejo (no tiene ni avatar ni video) y **no** debe subirse.
+> ⚠️ **El build que hay que subir es el 42.** El 41 ya salió a Play y traía un
+> bug grave: al **cerrar la app por completo y volver a abrirla pedía iniciar
+> sesión otra vez**, aunque la sesión siguiera guardada (el splash nuevo
+> decidía el destino antes de que Firebase terminara de restaurar al operador).
+> El 42 es exactamente el mismo contenido — **avatar con emotes en Mi Perfil**
+> (se ve en el drawer), **splash con video** (`assets/videos/splash.mp4`,
+> 720x1280, ~4,7 s) y **ráfagas (burst)** — con ese bug arreglado. El 40 y el 41
+> quedaron viejos y **no** deben subirse.
 
 ## Datos del build
 
 | Dato | Valor |
 |---|---|
 | `versionName` | **2.6.5** |
-| `versionCode` | **41** (el último subido es 39 / 2.6.4) |
+| `versionCode` | **42** (en Play está el 41; el último de 2.6.4 fue el 39) |
 | Archivo (Play) | `stark_go/build/app/outputs/bundle/release/app-release.aab` |
-| Copia en la raíz | `StarkGo-v2.6.5+41.aab` (idéntica) |
-| Tamaño AAB | **68.038.307 bytes** (64,9 MB) |
-| SHA-256 AAB | `826C11678033569E06335CB8408C6B037725BEA1493F3194C695F8113C52EDF7` |
+| Copia en la raíz | `StarkGo-v2.6.5+42.aab` (idéntica) |
+| Tamaño AAB | **68.038.949 bytes** (64,9 MB) |
+| SHA-256 AAB | `7480A1CDDE74B38BB4167CECDD19E231457926DE239FD189F690645AD139DCDE` |
 | APK de prueba | `stark_go/build/app/outputs/flutter-apk/app-release.apk` · 90.747.758 bytes (86,5 MB) |
-| Copia en la raíz | `StarkGo-v2.6.5+41.apk` (idéntica) |
-| SHA-256 APK | `1A45E7ECCED2B1E23C8703F122CFE2A7AF568E65EE815097B1CDC6716ECD86A3` |
+| Copia en la raíz | `StarkGo-v2.6.5+42.apk` (idéntica) |
+| SHA-256 APK | `C29878463DA682F9B1AD142CB4005715E27EDF6E73FD418C4E93AE3EFE99AADA` |
 | package | `com.starkgo.net.cardenCode` |
 | minSdk / targetSdk | 24 / 36 |
 | Firma | keystore `starkgo` (alias `starkgo`), `C:\Users\FABI\starkgo\keystore.jks` |
-| Fuente del `versionCode` | `stark_go/pubspec.yaml` → `version: 2.6.5+41` |
+| Fuente del `versionCode` | `stark_go/pubspec.yaml` → `version: 2.6.5+42` |
 
 Comando usado (desde `stark_go/`, **sin** `--build-name/--build-number`: ya
 salen del `pubspec`):
@@ -38,26 +42,22 @@ flutter build apk --release
 ## Novedades para pegar en Play Console (es-419, máx. 500 caracteres)
 
 ```
-Nuevo: ráfagas (burst) opcionales al crear cada velocidad. Si las activas, el
-cliente puede pasar unos segundos por encima de su plan; si las dejas apagadas,
-la cola queda solo con el límite normal (subida/bajada).
-Nuevo: elige tu avatar (emote) en Mi Perfil y se verá en el menú ☰.
-Nuevo: splash con video al abrir la app, mientras carga el panel.
-Arreglado: la ráfaga ya no rompe la configuración del MikroTik; si el router la
-rechaza, el resto de la cola se aplica igual.
+Arreglado: la sesión ya se conserva. Si cierras la app por completo y la
+vuelves a abrir, entras directo al panel sin escribir usuario y clave otra vez.
+Incluye lo del build anterior: ráfagas (burst) opcionales por velocidad, avatar
+(emote) en Mi Perfil y en el menú ☰, y el splash con video al abrir la app.
 Mejoras de estabilidad.
 ```
 
 ## Checklist de subida
 
 1. Play Console → **Producción** (o Prueba interna) → **Crear nueva versión**.
-2. Subir el AAB **nuevo** (versionCode 41; el 40 no tiene ni el avatar ni el
-   video). En la raíz del repo está la copia idéntica:
-   `StarkGo-v2.6.5+41.aab` (también sirve
-   `stark_go/build/app/outputs/bundle/release/app-release.aab`).
+2. Subir el AAB **nuevo** (versionCode 42: es el 41 con la sesión arreglada). En
+   la raíz del repo está la copia idéntica: `StarkGo-v2.6.5+42.aab` (también
+   sirve `stark_go/build/app/outputs/bundle/release/app-release.aab`).
 3. Pegar las novedades de arriba.
-4. Confirmar que Play muestra el `versionCode` **41** y que **no** pide revisar
-   la clave de carga (la firma es la misma de la 34, 36, 38, 39 y 40).
+4. Confirmar que Play muestra el `versionCode` **42** y que **no** pide revisar
+   la clave de carga (la firma es la misma de la 34, 36, 38, 39, 40 y 41).
 5. Revisar → Iniciar implementación.
 
 ## Qué cambió en esta versión (changelog interno)
@@ -133,7 +133,19 @@ Mejoras de estabilidad.
     splash nativo en `#122340` (mismo tono del ícono) para que no haya destello
     blanco antes del video.
   - Pruebas: `test/splash_widget_test.dart` (2 tests).
-- **Versión**: `pubspec.yaml` → `version: 2.6.5+41`.
+  - **Arreglo del build 42 — la sesión ya no se pierde al reabrir la app**
+    (mismo archivo, `_restaurarSesion()`): el build 41 decidía el destino con
+    `AppStateNotifier.instance.loggedIn` apenas resolvía
+    `authStateChanges().first`, pero ese notifier lo llena `main.dart` desde
+    `starkGoFirebaseUserStream()`, que pasa por un `debounce` de rxdart y llega
+    unas microtareas **después** ⇒ el splash veía `loggedIn == false` y mandaba
+    al login aunque la sesión siguiera guardada. Ahora: (1) la fuente de verdad
+    es el `User` de Firebase (`authStateChanges().first` con `timeout` de 6 s y
+    respaldo en `currentUser`); (2) con sesión se espera (hasta 2 s) a que el
+    notifier refleje al operador y, si el stream de `main.dart` no llegó, se
+    sincroniza ahí mismo (`currentUser` + `AppStateNotifier.update`), así el
+    router y el resto de la app ya ven la sesión antes de navegar.
+- **Versión**: `pubspec.yaml` → `version: 2.6.5+42`.
 
 ## Validación antes de subir
 
@@ -145,6 +157,7 @@ cd ..\stark_go
 flutter test test\velocidad_utils_test.dart        # 21/21 (14 + 7 de ráfaga)
 flutter test test\avatar_emote_service_test.dart   # 8/8 (avatar/emote)
 flutter test test\splash_widget_test.dart          # 2/2 (splash con video)
+flutter test test\widget_test.dart                 # 1/1 (arranque)
 flutter analyze lib\services\velocidad_utils.dart lib\services\vps_service.dart `
                 lib\pages\config_velocidades\config_velocidades_widget.dart `
                 lib\services\avatar_emote_service.dart `
@@ -153,7 +166,23 @@ flutter analyze lib\services\velocidad_utils.dart lib\services\vps_service.dart 
                 lib\pages\splash\splash_widget.dart
 ```
 
-## Verificación del build 41 (hecha)
+## Verificación del build 42 (hecha)
+
+| Chequeo | Resultado |
+|---|---|
+| `flutter analyze lib\pages\splash\splash_widget.dart` | **No issues found!** (12,1 s) ✅ |
+| `flutter test test\splash_widget_test.dart` | **2 tests, All tests passed** ✅ |
+| `flutter test test\widget_test.dart` | **1 test, All tests passed** ✅ |
+| `flutter build appbundle --release` | **exit 0** → `app-release.aab (64.9MB)` (68.038.949 bytes) ✅ |
+| `flutter build apk --release` | **exit 0** en 31,2 s → `app-release.apk (86.5MB)` (90.747.758 bytes) ✅ |
+| `versionCode` / `versionName` (`aapt2 dump badging`) | **42 / 2.6.5** ✅ |
+| `package` | `com.starkgo.net.cardenCode` ✅ |
+| Firma (`jarsigner -verify` del AAB) | **`jar verified.`** ✅ |
+| Video dentro del binario | `base/assets/flutter_assets/assets/videos/splash.mp4` en el AAB y `assets/flutter_assets/assets/videos/splash.mp4` en el APK (2.656.476 bytes) ✅ |
+| Copias versionadas | `stark_go/build/app/outputs/.../app-release.{aab,apk}` + `StarkGo-v2.6.5+42.aab` y `StarkGo-v2.6.5+42.apk` en la raíz ✅ |
+| Prueba en teléfono del arreglo | **pendiente (usuario)**: instalar el APK, iniciar sesión, **cerrar la app por completo** (recientes → deslizar) y abrirla de nuevo ⇒ debe entrar directo al panel |
+
+## Verificación del build 41 (hecha, ya en Play)
 
 | Chequeo | Resultado |
 |---|---|
@@ -209,8 +238,14 @@ velocidad, y la cola con su `max-limit` normal. Si la ráfaga fuera rechazada, e
   Simple Queues que ya existen en el router conservan su `burst-*` (RouterOS no
   borra atributos que no se le mandan). Para quitárselos a un cliente concreto:
   `/queue simple set [find name="CLIENTE"] burst-limit=0/0 burst-threshold=0/0`.
-- El `versionCode` solo puede subir: **41** es el que se sube (el 40 y el 39 no
-  llegaron a Play). Si hubiera que rehacer el build otra vez: `version: 2.6.5+42`.
+- El `versionCode` solo puede subir: en Play ya está el **41** (salido el
+  30/12), así que ahora se sube el **42** (el 40 y el 39 no llegaron a Play). Si
+  hubiera que rehacer el build otra vez: `version: 2.6.5+43`.
+- **Bug del 41 (sesión)**: el 41 mandaba al login al reabrir la app aunque la
+  sesión siguiera guardada; el 42 lo arregla (`_restaurarSesion()` espera a que
+  el arranque de auth de `main.dart` termine antes de decidir a dónde entrar).
+  No hay que limpiar datos ni cerrar sesión a mano: al instalar el 42 la sesión
+  guardada se restaura sola y entra directo al panel.
 - El APK de 86,5 MB es **universal** (arm64-v8a + armeabi-v7a + x86_64) y sirve
   para instalar a mano; Play usa el AAB (Play entrega sólo la ABI del equipo).
 - **Video del splash**: `stark_go/assets/videos/splash.mp4` (720x1280, H.264 +
